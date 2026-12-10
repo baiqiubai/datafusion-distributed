@@ -1130,9 +1130,9 @@ mod tests {
 
         let child =
             || -> Arc<dyn ExecutionPlan> { Arc::new(EmptyExec::new(Arc::new(Schema::empty()))) };
-        let union = ChildrenIsolatorUnionExec::from_children_and_weights(
+        let union = ChildrenIsolatorUnionExec::from_children_and_annotations(
             [child(), child(), child()],
-            [des(1.0), des(1.0), des(1.0)],
+            [soft(1.0), soft(1.0), soft(1.0)],
             2,
         )?;
         assert_eq!(union.task_count(), 2);
