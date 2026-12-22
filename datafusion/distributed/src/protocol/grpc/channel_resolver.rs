@@ -180,8 +180,12 @@ mod tests {
         let resolver = DefaultChannelResolver::default();
         let mut client = resolver.get_worker_client_for_url(&url).await?;
         let mut frames = client.watch_worker_status().await?;
-        let first = timeout(Duration::from_secs(2), frames.next()).await?.unwrap()?;
-        let second = timeout(Duration::from_secs(2), frames.next()).await?.unwrap()?;
+        let first = timeout(Duration::from_secs(2), frames.next())
+            .await?
+            .unwrap()?;
+        let second = timeout(Duration::from_secs(2), frames.next())
+            .await?
+            .unwrap()?;
         assert_eq!(first.memory_state, MemoryPressureState::Normal);
         assert_eq!(first.pool_ratio, Some(0.0));
         assert!(first.sampled_at_unix_ms > 0);

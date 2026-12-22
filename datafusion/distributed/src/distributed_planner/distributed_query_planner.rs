@@ -88,7 +88,12 @@ pub fn create_distributed_plan(
 ) -> BoxFuture<'_, datafusion::common::Result<Arc<dyn ExecutionPlan>>> {
     Box::pin(async move {
         if original_plan.is::<DistributedExec>() {
-            if let Some(config) = session.config().options().extensions.get::<DistributedConfig>() {
+            if let Some(config) = session
+                .config()
+                .options()
+                .extensions
+                .get::<DistributedConfig>()
+            {
                 config.validate_query_tasks(&original_plan)?;
             }
             return Ok(original_plan);
@@ -250,10 +255,15 @@ mod query_budget_tests {
         let leaf = Arc::new(EmptyExec::new(Arc::new(Schema::empty())));
         let plan = stage(stage(leaf, 3, 1), 1, 1);
         let prepared = prepare_network_boundaries(plan).unwrap();
-        let mut config = DistributedConfig::default();
-        config.max_tasks_per_query = 3;
+        let config = DistributedConfig {
+            max_tasks_per_query: 3,
+            ..DistributedConfig::default()
+        };
         config.validate_query_tasks(&prepared).unwrap();
-        config.max_tasks_per_query = 2;
+        let config = DistributedConfig {
+            max_tasks_per_query: 2,
+            ..DistributedConfig::default()
+        };
         assert!(config.validate_query_tasks(&prepared).is_err());
     }
 
@@ -261,15 +271,29 @@ mod query_budget_tests {
     fn budget_sums_stages_and_rejects_dynamic_planning_only_when_enabled() {
         let leaf = Arc::new(EmptyExec::new(Arc::new(Schema::empty())));
         let plan = stage(stage(leaf, 4, 2), 2, 1);
-        let mut config = DistributedConfig::default();
+        let config = DistributedConfig::default();
         config.validate_query_tasks(&plan).unwrap();
-        config.max_tasks_per_query = 5;
+        let config = DistributedConfig {
+            max_tasks_per_query: 5,
+            ..DistributedConfig::default()
+        };
         assert!(config.validate_query_tasks(&plan).is_err());
-        config.max_tasks_per_query = 6;
+        let config = DistributedConfig {
+            max_tasks_per_query: 6,
+            ..DistributedConfig::default()
+        };
         config.validate_query_tasks(&plan).unwrap();
-        config.dynamic_task_count = true;
+        let config = DistributedConfig {
+            max_tasks_per_query: 6,
+            dynamic_task_count: true,
+            ..DistributedConfig::default()
+        };
         assert!(config.validate_query_tasks(&plan).is_err());
-        config.max_tasks_per_query = 0;
+        let config = DistributedConfig {
+            max_tasks_per_query: 0,
+            dynamic_task_count: true,
+            ..DistributedConfig::default()
+        };
         config.validate_query_tasks(&plan).unwrap();
     }
 }
