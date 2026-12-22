@@ -1,5 +1,5 @@
 use crate::protocol::LocalWorkerContext;
-use crate::worker::{SingleWriteMultiRead, WorkerSessionBuilder};
+use crate::worker::{MemoryStatusMonitor, SingleWriteMultiRead, WorkerSessionBuilder};
 use crate::{DefaultSessionBuilder, TaskData, TaskKey};
 use datafusion::common::DataFusionError;
 use datafusion::execution::runtime_env::RuntimeEnv;
@@ -26,6 +26,8 @@ pub struct Worker {
     pub(super) session_builder: Arc<dyn WorkerSessionBuilder + Send + Sync>,
     pub(crate) max_message_size: Option<usize>,
     pub(super) version: Cow<'static, str>,
+    pub(crate) memory_monitor: Option<Arc<MemoryStatusMonitor>>,
+    pub(crate) status_heartbeat_interval: Duration,
     #[cfg(feature = "integration")]
     pub(super) coordinator_channels_running: Arc<AtomicUsize>,
 }
@@ -39,6 +41,8 @@ impl Default for Worker {
             session_builder: Arc::new(DefaultSessionBuilder),
             max_message_size: Some(usize::MAX),
             version: Cow::Borrowed(""),
+            memory_monitor: None,
+            status_heartbeat_interval: Duration::from_secs(1),
             #[cfg(feature = "integration")]
             coordinator_channels_running: Arc::new(AtomicUsize::new(0)),
         }
@@ -88,6 +92,18 @@ impl Worker {
     /// Returns the version set by [Self::with_version].
     pub fn version(&self) -> &str {
         &self.version
+    }
+
+    /// Sets the worker memory status monitor used by `WatchWorkerStatus`.
+    pub fn with_memory_monitor(mut self, monitor: Arc<MemoryStatusMonitor>) -> Self {
+        self.memory_monitor = Some(monitor);
+        self
+    }
+
+    /// Sets the heartbeat interval used by `WatchWorkerStatus`.
+    pub fn with_status_heartbeat_interval(mut self, interval: Duration) -> Self {
+        self.status_heartbeat_interval = interval;
+        self
     }
 
     /// Builds a [LocalWorkerContext] suitable to be injecting into a coordinating [SessionContext].

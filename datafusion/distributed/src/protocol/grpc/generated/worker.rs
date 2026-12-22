@@ -150,6 +150,50 @@ pub struct GetWorkerInfoResponse {
     #[prost(string, tag = "1")]
     pub version: ::prost::alloc::string::String,
 }
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct WatchWorkerStatusRequest {}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum MemoryPressureState {
+    MemoryNormal = 0,
+    MemoryOverloaded = 1,
+    MemoryCooldown = 2,
+}
+impl MemoryPressureState {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::MemoryNormal => "MEMORY_NORMAL",
+            Self::MemoryOverloaded => "MEMORY_OVERLOADED",
+            Self::MemoryCooldown => "MEMORY_COOLDOWN",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "MEMORY_NORMAL" => Some(Self::MemoryNormal),
+            "MEMORY_OVERLOADED" => Some(Self::MemoryOverloaded),
+            "MEMORY_COOLDOWN" => Some(Self::MemoryCooldown),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct WorkerLoadSnapshot {
+    #[prost(uint64, tag = "1")]
+    pub seq: u64,
+    #[prost(uint64, tag = "2")]
+    pub sampled_at_unix_ms: u64,
+    #[prost(double, optional, tag = "3")]
+    pub pool_ratio: ::core::option::Option<f64>,
+    #[prost(double, optional, tag = "4")]
+    pub rss_ratio: ::core::option::Option<f64>,
+    #[prost(enumeration = "MemoryPressureState", tag = "5")]
+    pub memory_state: i32,
+}
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SetPlanRequest {
     /// The unique identifier of the task to which the subplan belongs to.
@@ -453,6 +497,25 @@ pub mod worker_service_client {
                 .insert(GrpcMethod::new("worker.WorkerService", "GetWorkerInfo"));
             self.inner.unary(req, path, codec).await
         }
+        /// Streams the worker's memory pressure state snapshots.
+        pub async fn watch_worker_status(
+            &mut self,
+            request: impl tonic::IntoRequest<super::WatchWorkerStatusRequest>,
+        ) -> std::result::Result<
+            tonic::Response<tonic::codec::Streaming<super::WorkerLoadSnapshot>>,
+            tonic::Status,
+        > {
+            self.inner.ready().await.map_err(|e| {
+                tonic::Status::unknown(format!("Service was not ready: {}", e.into()))
+            })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path =
+                http::uri::PathAndQuery::from_static("/worker.WorkerService/WatchWorkerStatus");
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("worker.WorkerService", "WatchWorkerStatus"));
+            self.inner.server_streaming(req, path, codec).await
+        }
     }
 }
 /// Generated server implementations.
@@ -495,6 +558,16 @@ pub mod worker_service_server {
             &self,
             request: tonic::Request<super::GetWorkerInfoRequest>,
         ) -> std::result::Result<tonic::Response<super::GetWorkerInfoResponse>, tonic::Status>;
+        /// Server streaming response type for the WatchWorkerStatus method.
+        type WatchWorkerStatusStream: tonic::codegen::tokio_stream::Stream<
+                Item = std::result::Result<super::WorkerLoadSnapshot, tonic::Status>,
+            > + std::marker::Send
+            + 'static;
+        /// Streams the worker's memory pressure state snapshots.
+        async fn watch_worker_status(
+            &self,
+            request: tonic::Request<super::WatchWorkerStatusRequest>,
+        ) -> std::result::Result<tonic::Response<Self::WatchWorkerStatusStream>, tonic::Status>;
     }
     #[derive(Debug)]
     pub struct WorkerServiceServer<T> {
@@ -696,6 +769,50 @@ pub mod worker_service_server {
                                 max_encoding_message_size,
                             );
                         let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/worker.WorkerService/WatchWorkerStatus" => {
+                    #[allow(non_camel_case_types)]
+                    struct WatchWorkerStatusSvc<T: WorkerService>(pub Arc<T>);
+                    impl<T: WorkerService>
+                        tonic::server::ServerStreamingService<super::WatchWorkerStatusRequest>
+                        for WatchWorkerStatusSvc<T>
+                    {
+                        type Response = super::WorkerLoadSnapshot;
+                        type ResponseStream = T::WatchWorkerStatusStream;
+                        type Future =
+                            BoxFuture<tonic::Response<Self::ResponseStream>, tonic::Status>;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::WatchWorkerStatusRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as WorkerService>::watch_worker_status(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = WatchWorkerStatusSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.server_streaming(method, req).await;
                         Ok(res)
                     };
                     Box::pin(fut)

@@ -1,8 +1,8 @@
-use crate::{MaybeEncoded, ProducerHead, WorkUnit};
+use crate::{MaybeEncoded, MemorySnapshot, ProducerHead, WorkUnit};
 use async_trait::async_trait;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion::common::Result;
+use datafusion::common::{Result, not_impl_err};
 use datafusion::execution::TaskContext;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::ExecutionPlan;
@@ -39,6 +39,12 @@ pub trait WorkerChannel: Send + Sync {
         metrics: ExecutionPlanMetricsSet,
         task_ctx: &Arc<TaskContext>,
     ) -> Result<Vec<BoxStream<'static, Result<RecordBatch>>>>;
+
+    /// Subscribe to current worker memory pressure, changes and heartbeats.
+    /// Custom transports may opt out of status reporting.
+    async fn watch_worker_status(&mut self) -> Result<BoxStream<'static, Result<MemorySnapshot>>> {
+        not_impl_err!("worker status subscriptions are unsupported by this transport")
+    }
 
     /// Returns metadata about a worker. Currently only used for worker versioning.
     async fn get_worker_info(

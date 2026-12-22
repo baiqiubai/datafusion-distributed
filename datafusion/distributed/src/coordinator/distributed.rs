@@ -218,6 +218,11 @@ impl ExecutionPlan for DistributedExec {
             );
         }
 
+        // Direct DistributedExec constructors (e.g. compaction) bypass the
+        // planner. Enforce the same policy before opening any task channels.
+        let config = DistributedConfig::from_config_options(context.session_config().options())?;
+        config.validate_query_tasks(&self.base_plan)?;
+        let dynamic_task_count = config.dynamic_task_count;
         let base_plan = Arc::clone(&self.base_plan);
         let prepared_plan = Arc::clone(&self.prepared_plan);
         let collect_dynamic_filters = self.completed_dynamic_filter_store.is_some();
@@ -246,8 +251,7 @@ impl ExecutionPlan for DistributedExec {
             // 6. The response stream finishes, ending the query for the user.
             let _guard = guard;
 
-            let d_cfg = DistributedConfig::from_config_options(context.session_config().options())?;
-            let mut prepared = match d_cfg.dynamic_task_count {
+            let mut prepared = match dynamic_task_count {
                 true => prepare_dynamic_plan(&query_coordinator, &base_plan).await?,
                 false => prepare_static_plan(&query_coordinator, &base_plan).await?,
             };

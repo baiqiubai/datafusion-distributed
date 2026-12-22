@@ -13,7 +13,8 @@ use crate::explain_analyze::DistributedAnalyzeExec;
 use crate::{DistributedConfig, DistributedExec, NetworkBoundaryExt};
 use async_trait::async_trait;
 use datafusion::catalog::Session;
-use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::plan_err;
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::execution::context::QueryPlanner;
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::physical_plan::analyze::AnalyzeExec;
@@ -87,6 +88,9 @@ pub fn create_distributed_plan(
 ) -> BoxFuture<'_, datafusion::common::Result<Arc<dyn ExecutionPlan>>> {
     Box::pin(async move {
         if original_plan.is::<DistributedExec>() {
+            if let Some(config) = session.config().options().extensions.get::<DistributedConfig>() {
+                config.validate_query_tasks(&original_plan)?;
+            }
             return Ok(original_plan);
         }
 
@@ -110,6 +114,7 @@ pub fn create_distributed_plan(
         let session_cfg = session.config();
         let cfg = session_cfg.options();
         let d_cfg = DistributedConfig::from_config_options(cfg)?;
+        d_cfg.validate_task_planning_mode()?;
 
         // The plan already contains network boundaries set by the user. Just ensure they have nice
         // unique identifiers for each stage, and move forward with it.
@@ -135,7 +140,7 @@ pub fn create_distributed_plan(
                 return Ok(plan);
             }
             let plan = push_fetch_into_network_coalesce(plan)?;
-            return Ok(create_distributed_exec(Arc::clone(&plan), d_cfg));
+            return create_distributed_exec(plan, d_cfg);
         }
 
         let mut plan = Arc::clone(&original_plan);
@@ -152,7 +157,7 @@ pub fn create_distributed_plan(
 
         if d_cfg.dynamic_task_count {
             // The task count will be decided dynamically at execution time.
-            return Ok(create_distributed_exec(Arc::clone(&plan), d_cfg));
+            return create_distributed_exec(plan, d_cfg);
         }
 
         // Compute per-node task counts and inject `Network*Exec` nodes at the stage boundaries.
@@ -167,19 +172,106 @@ pub fn create_distributed_plan(
         let plan = partial_reduce_below_network_shuffles(plan, cfg)?;
         let plan = push_fetch_into_network_coalesce(plan)?;
 
-        Ok(create_distributed_exec(Arc::clone(&plan), d_cfg))
+        create_distributed_exec(plan, d_cfg)
     })
+}
+
+impl DistributedConfig {
+    fn validate_task_planning_mode(&self) -> datafusion::common::Result<()> {
+        if self.max_tasks_per_query > 0 && self.dynamic_task_count {
+            return plan_err!("max_tasks_per_query is not supported with dynamic_task_count");
+        }
+        Ok(())
+    }
+
+    /// Count only the boundaries that survive preparation. Each produces one
+    /// worker task per input stage task. The coordinator head has no boundary.
+    ///
+    /// Public so callers that construct a [DistributedExec] directly (for
+    /// example compaction or vector-batch plans) can enforce the same budget
+    /// at plan-construction time instead of waiting for execution.
+    pub fn validate_query_tasks(
+        &self,
+        plan: &Arc<dyn ExecutionPlan>,
+    ) -> datafusion::common::Result<()> {
+        let limit = self.max_tasks_per_query;
+        if limit == 0 {
+            return Ok(());
+        }
+        self.validate_task_planning_mode()?;
+        let mut total = 0usize;
+        plan.apply(|node| {
+            if let Some(boundary) = node.as_network_boundary() {
+                let Some(sum) = total.checked_add(boundary.input_stage().task_count()) else {
+                    return plan_err!("max_tasks_per_query exceeded: task count overflow");
+                };
+                total = sum;
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        if total > limit {
+            return plan_err!(
+                "max_tasks_per_query {limit} exceeded: query requires {total} distributed tasks"
+            );
+        }
+        Ok(())
+    }
 }
 
 fn create_distributed_exec(
     plan: Arc<dyn ExecutionPlan>,
     d_cfg: &DistributedConfig,
-) -> Arc<dyn ExecutionPlan> {
-    Arc::new(
+) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
+    d_cfg.validate_query_tasks(&plan)?;
+    Ok(Arc::new(
         DistributedExec::new(plan)
             .with_metrics_collection(d_cfg.collect_metrics)
             .with_dynamic_filter_collection(d_cfg.collect_dynamic_filters),
-    )
+    ))
+}
+
+#[cfg(test)]
+mod query_budget_tests {
+    use super::*;
+    use crate::NetworkCoalesceExec;
+    use datafusion::arrow::datatypes::Schema;
+    use datafusion::physical_plan::empty::EmptyExec;
+
+    fn stage(
+        input: Arc<dyn ExecutionPlan>,
+        producers: usize,
+        consumers: usize,
+    ) -> Arc<dyn ExecutionPlan> {
+        Arc::new(NetworkCoalesceExec::try_new(input, producers, consumers).unwrap())
+    }
+
+    #[test]
+    fn count_only_surviving_worker_tasks() {
+        let leaf = Arc::new(EmptyExec::new(Arc::new(Schema::empty())));
+        let plan = stage(stage(leaf, 3, 1), 1, 1);
+        let prepared = prepare_network_boundaries(plan).unwrap();
+        let mut config = DistributedConfig::default();
+        config.max_tasks_per_query = 3;
+        config.validate_query_tasks(&prepared).unwrap();
+        config.max_tasks_per_query = 2;
+        assert!(config.validate_query_tasks(&prepared).is_err());
+    }
+
+    #[test]
+    fn budget_sums_stages_and_rejects_dynamic_planning_only_when_enabled() {
+        let leaf = Arc::new(EmptyExec::new(Arc::new(Schema::empty())));
+        let plan = stage(stage(leaf, 4, 2), 2, 1);
+        let mut config = DistributedConfig::default();
+        config.validate_query_tasks(&plan).unwrap();
+        config.max_tasks_per_query = 5;
+        assert!(config.validate_query_tasks(&plan).is_err());
+        config.max_tasks_per_query = 6;
+        config.validate_query_tasks(&plan).unwrap();
+        config.dynamic_task_count = true;
+        assert!(config.validate_query_tasks(&plan).is_err());
+        config.max_tasks_per_query = 0;
+        config.validate_query_tasks(&plan).unwrap();
+    }
 }
 
 #[cfg(test)]

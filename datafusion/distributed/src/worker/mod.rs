@@ -1,5 +1,6 @@
 mod impl_coordinator_channel;
 mod impl_execute_task;
+mod memory_monitor;
 mod session_builder;
 mod single_write_multi_read;
 mod task_data;
@@ -12,6 +13,9 @@ pub(crate) use single_write_multi_read::SingleWriteMultiRead;
 pub(crate) use worker_connection_pool::{PartitionMapping, WorkerConnectionPool};
 
 pub use impl_coordinator_channel::CoordinatorChannelResult;
+pub use memory_monitor::{
+    MemoryMonitorConfig, MemoryPressureState, MemorySnapshot, MemoryStatusMonitor,
+};
 pub use session_builder::{
     DefaultSessionBuilder, MappedWorkerSessionBuilder, MappedWorkerSessionBuilderExt,
     WorkerQueryContext, WorkerSessionBuilder,

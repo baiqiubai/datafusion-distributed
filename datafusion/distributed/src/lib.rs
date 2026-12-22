@@ -75,7 +75,8 @@ pub use work_unit_feed::{
 };
 pub use worker::{
     CoordinatorChannelResult, DefaultSessionBuilder, MappedWorkerSessionBuilder,
-    MappedWorkerSessionBuilderExt, TaskData, Worker, WorkerQueryContext, WorkerSessionBuilder,
+    MappedWorkerSessionBuilderExt, MemoryMonitorConfig, MemoryPressureState, MemorySnapshot,
+    MemoryStatusMonitor, TaskData, Worker, WorkerQueryContext, WorkerSessionBuilder,
 };
 
 #[cfg(any(feature = "integration", test))]

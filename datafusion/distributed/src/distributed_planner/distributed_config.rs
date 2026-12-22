@@ -58,6 +58,9 @@ extensions_options! {
         /// If set to 0, this value is the number of workers returned by the provided `WorkerResolver`.
         /// It defaults to 0.
         pub max_tasks_per_stage: usize, default = 0
+        /// Maximum total planned tasks across all distributed stages of a query.
+        /// If set to 0, the total planned tasks are not limited.
+        pub max_tasks_per_query: usize, default = 0
         /// Fan-out threshold for choosing between Direct and TwoPhase shuffle modes. In Direct mode
         /// the producer hashes into `consumer_task_count × consumer_partition_count` global buckets;
         /// TwoPhase mode is used when that product meets or exceeds this value, reducing the

@@ -156,7 +156,45 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn watch_status_through_resolver() -> Result<(), Box<dyn Error>> {
+        use crate::{MemoryMonitorConfig, MemoryPressureState, MemoryStatusMonitor};
+        use datafusion::execution::memory_pool::GreedyMemoryPool;
+        use futures::StreamExt;
+        use tokio::time::timeout;
+
+        let monitor = MemoryStatusMonitor::new(
+            Arc::new(GreedyMemoryPool::new(1024)),
+            1024,
+            Duration::from_secs(60),
+            MemoryMonitorConfig {
+                pod_memory_limit_bytes: Some(u64::MAX),
+                ..Default::default()
+            },
+        );
+        monitor.start()?;
+        let worker = Worker::default()
+            .with_memory_monitor(monitor)
+            .with_status_heartbeat_interval(Duration::from_millis(20));
+        let (url, _guard) = serve_worker(worker).await?;
+        let resolver = DefaultChannelResolver::default();
+        let mut client = resolver.get_worker_client_for_url(&url).await?;
+        let mut frames = client.watch_worker_status().await?;
+        let first = timeout(Duration::from_secs(2), frames.next()).await?.unwrap()?;
+        let second = timeout(Duration::from_secs(2), frames.next()).await?.unwrap()?;
+        assert_eq!(first.memory_state, MemoryPressureState::Normal);
+        assert_eq!(first.pool_ratio, Some(0.0));
+        assert!(first.sampled_at_unix_ms > 0);
+        assert_eq!(second.seq, first.seq + 1);
+        assert_eq!(second.sampled_at_unix_ms, first.sampled_at_unix_ms);
+        Ok(())
+    }
+
     async fn spawn_http_localhost_worker() -> Result<(Url, SpawnedTask<()>), Box<dyn Error>> {
+        serve_worker(Worker::default()).await
+    }
+
+    async fn serve_worker(worker: Worker) -> Result<(Url, SpawnedTask<()>), Box<dyn Error>> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
 
         let port = listener
@@ -164,8 +202,7 @@ mod tests {
             .expect("Failed to get local address")
             .port();
 
-        let task = SpawnedTask::spawn(async {
-            let worker = Worker::default();
+        let task = SpawnedTask::spawn(async move {
             let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
             if let Err(err) = Server::builder()
                 .add_service(worker.into_worker_server())

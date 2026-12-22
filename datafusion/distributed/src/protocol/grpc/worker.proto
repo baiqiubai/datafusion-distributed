@@ -12,6 +12,8 @@ service WorkerService {
   rpc ExecuteTask(ExecuteTaskRequest) returns (stream FlightData);
   // Returns metadata about a worker. Currently only used for worker versioning.
   rpc GetWorkerInfo(GetWorkerInfoRequest) returns (GetWorkerInfoResponse);
+  // Streams the worker's memory pressure state snapshots.
+  rpc WatchWorkerStatus(WatchWorkerStatusRequest) returns (stream WorkerLoadSnapshot);
 }
 
 message CoordinatorToWorkerMsg {
@@ -130,6 +132,22 @@ message GetWorkerInfoRequest {}
 
 message GetWorkerInfoResponse {
   string version = 1;
+}
+
+message WatchWorkerStatusRequest {}
+
+enum MemoryPressureState {
+  MEMORY_NORMAL = 0;
+  MEMORY_OVERLOADED = 1;
+  MEMORY_COOLDOWN = 2;
+}
+
+message WorkerLoadSnapshot {
+  uint64 seq = 1;
+  uint64 sampled_at_unix_ms = 2;
+  optional double pool_ratio = 3;
+  optional double rss_ratio = 4;
+  MemoryPressureState memory_state = 5;
 }
 
 message SetPlanRequest {

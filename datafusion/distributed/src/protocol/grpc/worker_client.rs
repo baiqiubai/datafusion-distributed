@@ -14,6 +14,7 @@ use crate::{
     SetPlanRequest, TaskCompletedDynamicFilters, TaskDynamicFilter, TaskKey, TaskMetrics,
     WorkUnitBatch, WorkUnitFeedDeclaration, WorkUnitMsg, WorkerChannel, WorkerToCoordinatorMsg,
 };
+use crate::{MemoryPressureState, MemorySnapshot};
 use arrow_flight::FlightData;
 use arrow_flight::decode::FlightRecordBatchStream;
 use arrow_flight::error::FlightError;
@@ -21,7 +22,7 @@ use async_trait::async_trait;
 use datafusion::arrow::array::RecordBatch;
 use datafusion::common::instant::Instant;
 use datafusion::common::runtime::SpawnedTask;
-use datafusion::common::{DataFusionError, Result};
+use datafusion::common::{DataFusionError, Result, exec_datafusion_err};
 use datafusion::execution::TaskContext;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::physical_expr_common::metrics::{Count, Label, MetricBuilder, MetricValue, Time};
@@ -381,6 +382,35 @@ impl WorkerChannel for pb::worker_service_client::WorkerServiceClient<BoxCloneSy
         }
 
         Ok(result)
+    }
+
+    async fn watch_worker_status(&mut self) -> Result<BoxStream<'static, Result<MemorySnapshot>>> {
+        let stream = self
+            .watch_worker_status(pb::WatchWorkerStatusRequest {})
+            .await
+            .map_err(map_status_to_datafusion_error)?
+            .into_inner();
+        Ok(stream
+            .map(|frame| {
+                let frame = frame.map_err(map_status_to_datafusion_error)?;
+                let state =
+                    pb::MemoryPressureState::try_from(frame.memory_state).map_err(|_| {
+                        exec_datafusion_err!("unknown worker memory state {}", frame.memory_state)
+                    })?;
+                let memory_state = match state {
+                    pb::MemoryPressureState::MemoryNormal => MemoryPressureState::Normal,
+                    pb::MemoryPressureState::MemoryOverloaded => MemoryPressureState::Overloaded,
+                    pb::MemoryPressureState::MemoryCooldown => MemoryPressureState::Cooldown,
+                };
+                Ok(MemorySnapshot {
+                    seq: frame.seq,
+                    sampled_at_unix_ms: frame.sampled_at_unix_ms,
+                    pool_ratio: frame.pool_ratio,
+                    rss_ratio: frame.rss_ratio,
+                    memory_state,
+                })
+            })
+            .boxed())
     }
 
     async fn get_worker_info(

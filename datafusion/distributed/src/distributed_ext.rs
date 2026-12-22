@@ -535,6 +535,19 @@ pub trait DistributedExt: Sized {
         max_tasks_per_stage: usize,
     ) -> Result<(), DataFusionError>;
 
+    /// Sets the maximum total planned tasks across all distributed stages of a query.
+    /// 0 means unlimited.
+    fn with_distributed_max_tasks_per_query(
+        self,
+        max_tasks_per_query: usize,
+    ) -> Result<Self, DataFusionError>;
+
+    /// Same as [DistributedExt::with_distributed_max_tasks_per_query] but with an in-place mutation.
+    fn set_distributed_max_tasks_per_query(
+        &mut self,
+        max_tasks_per_query: usize,
+    ) -> Result<(), DataFusionError>;
+
     /// Sets the `consumer_task_count × consumer_partition_count` threshold at which the planner
     /// switches from Direct to TwoPhase shuffle mode. Defaults to 50.
     fn with_distributed_two_step_shuffle_fanout_threshold(
@@ -1023,6 +1036,15 @@ impl DistributedExt for SessionConfig {
         Ok(())
     }
 
+    fn set_distributed_max_tasks_per_query(
+        &mut self,
+        max_tasks_per_query: usize,
+    ) -> Result<(), DataFusionError> {
+        let d_cfg = DistributedConfig::from_config_options_mut(self.options_mut())?;
+        d_cfg.max_tasks_per_query = max_tasks_per_query;
+        Ok(())
+    }
+
     fn set_distributed_two_step_shuffle_fanout_threshold(
         &mut self,
         threshold: usize,
@@ -1185,6 +1207,10 @@ impl DistributedExt for SessionConfig {
             #[call(set_distributed_max_tasks_per_stage)]
             #[expr($?;Ok(self))]
             fn with_distributed_max_tasks_per_stage(mut self, max_tasks_per_stage: usize) -> Result<Self, DataFusionError>;
+
+            #[call(set_distributed_max_tasks_per_query)]
+            #[expr($?;Ok(self))]
+            fn with_distributed_max_tasks_per_query(mut self, max_tasks_per_query: usize) -> Result<Self, DataFusionError>;
 
             #[call(set_distributed_two_step_shuffle_fanout_threshold)]
             #[expr($?;Ok(self))]
@@ -1349,6 +1375,11 @@ impl DistributedExt for SessionStateBuilder {
             #[call(set_distributed_max_tasks_per_stage)]
             #[expr($?;Ok(self))]
             fn with_distributed_max_tasks_per_stage(mut self, max_tasks_per_stage: usize) -> Result<Self, DataFusionError>;
+
+            fn set_distributed_max_tasks_per_query(&mut self, max_tasks_per_query: usize) -> Result<(), DataFusionError>;
+            #[call(set_distributed_max_tasks_per_query)]
+            #[expr($?;Ok(self))]
+            fn with_distributed_max_tasks_per_query(mut self, max_tasks_per_query: usize) -> Result<Self, DataFusionError>;
 
             fn set_distributed_two_step_shuffle_fanout_threshold(&mut self, threshold: usize) -> Result<(), DataFusionError>;
             #[call(set_distributed_two_step_shuffle_fanout_threshold)]
@@ -1535,6 +1566,11 @@ impl DistributedExt for SessionState {
             #[expr($?;Ok(self))]
             fn with_distributed_max_tasks_per_stage(mut self, max_tasks_per_stage: usize) -> Result<Self, DataFusionError>;
 
+            fn set_distributed_max_tasks_per_query(&mut self, max_tasks_per_query: usize) -> Result<(), DataFusionError>;
+            #[call(set_distributed_max_tasks_per_query)]
+            #[expr($?;Ok(self))]
+            fn with_distributed_max_tasks_per_query(mut self, max_tasks_per_query: usize) -> Result<Self, DataFusionError>;
+
             fn set_distributed_two_step_shuffle_fanout_threshold(&mut self, threshold: usize) -> Result<(), DataFusionError>;
             #[call(set_distributed_two_step_shuffle_fanout_threshold)]
             #[expr($?;Ok(self))]
@@ -1712,6 +1748,11 @@ impl DistributedExt for SessionContext {
             #[call(set_distributed_max_tasks_per_stage)]
             #[expr($?;Ok(self))]
             fn with_distributed_max_tasks_per_stage(self, max_tasks_per_stage: usize) -> Result<Self, DataFusionError>;
+
+            fn set_distributed_max_tasks_per_query(&mut self, max_tasks_per_query: usize) -> Result<(), DataFusionError>;
+            #[call(set_distributed_max_tasks_per_query)]
+            #[expr($?;Ok(self))]
+            fn with_distributed_max_tasks_per_query(self, max_tasks_per_query: usize) -> Result<Self, DataFusionError>;
 
             fn set_distributed_two_step_shuffle_fanout_threshold(&mut self, threshold: usize) -> Result<(), DataFusionError>;
             #[call(set_distributed_two_step_shuffle_fanout_threshold)]

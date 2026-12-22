@@ -14,6 +14,7 @@ use crate::{
 };
 
 use crate::worker::CoordinatorChannelResult;
+use crate::worker::{MemoryPressureState, MemorySnapshot};
 use arrow_flight::FlightData;
 use arrow_flight::encode::{DictionaryHandling, FlightDataEncoder, FlightDataEncoderBuilder};
 use arrow_flight::error::FlightError;
@@ -200,6 +201,39 @@ impl pb::worker_service_server::WorkerService for Worker {
         Ok(Response::new(pb::GetWorkerInfoResponse {
             version: self.version().to_string(),
         }))
+    }
+
+    type WatchWorkerStatusStream = BoxStream<'static, Result<pb::WorkerLoadSnapshot, Status>>;
+
+    async fn watch_worker_status(
+        &self,
+        _request: Request<pb::WatchWorkerStatusRequest>,
+    ) -> Result<Response<Self::WatchWorkerStatusStream>, Status> {
+        let Some(monitor) = self.memory_monitor.clone() else {
+            return Err(Status::unavailable(
+                "memory status monitor is not configured on this worker",
+            ));
+        };
+        let stream = monitor
+            .status_stream(self.status_heartbeat_interval)
+            .map(|snapshot| Ok(memory_snapshot_to_proto(&snapshot)))
+            .boxed();
+        Ok(Response::new(stream))
+    }
+}
+
+fn memory_snapshot_to_proto(snapshot: &MemorySnapshot) -> pb::WorkerLoadSnapshot {
+    let memory_state = match snapshot.memory_state {
+        MemoryPressureState::Normal => pb::MemoryPressureState::MemoryNormal as i32,
+        MemoryPressureState::Overloaded => pb::MemoryPressureState::MemoryOverloaded as i32,
+        MemoryPressureState::Cooldown => pb::MemoryPressureState::MemoryCooldown as i32,
+    };
+    pb::WorkerLoadSnapshot {
+        seq: snapshot.seq,
+        sampled_at_unix_ms: snapshot.sampled_at_unix_ms,
+        pool_ratio: snapshot.pool_ratio,
+        rss_ratio: snapshot.rss_ratio,
+        memory_state,
     }
 }
 

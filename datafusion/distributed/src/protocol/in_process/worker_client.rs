@@ -1,10 +1,10 @@
 use crate::{
     CoordinatorToWorkerMsg, ExecuteTaskRequest, GetWorkerInfoRequest, GetWorkerInfoResponse,
-    SetPlanRequest, Worker, WorkerChannel, WorkerToCoordinatorMsg,
+    MemorySnapshot, SetPlanRequest, Worker, WorkerChannel, WorkerToCoordinatorMsg,
 };
 use async_trait::async_trait;
 use datafusion::arrow::array::RecordBatch;
-use datafusion::common::Result;
+use datafusion::common::{Result, exec_datafusion_err};
 use datafusion::execution::TaskContext;
 use datafusion::physical_expr_common::metrics::ExecutionPlanMetricsSet;
 use futures::StreamExt;
@@ -50,6 +50,17 @@ impl WorkerChannel for InProcessWorkerClient {
     ) -> Result<Vec<BoxStream<'static, Result<RecordBatch>>>> {
         let (result, _) = self.local_worker.execute_task(request).await?;
         Ok(result.into_iter().map(|v| v.boxed()).collect())
+    }
+
+    async fn watch_worker_status(&mut self) -> Result<BoxStream<'static, Result<MemorySnapshot>>> {
+        let worker = &self.local_worker;
+        let monitor = worker.memory_monitor.as_ref().ok_or_else(|| {
+            exec_datafusion_err!("memory status monitor is not configured on this worker")
+        })?;
+        Ok(monitor
+            .status_stream(worker.status_heartbeat_interval)
+            .map(Ok)
+            .boxed())
     }
 
     async fn get_worker_info(
