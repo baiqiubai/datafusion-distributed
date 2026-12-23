@@ -1,3 +1,4 @@
+mod admission;
 mod impl_coordinator_channel;
 mod impl_execute_task;
 mod memory_monitor;
@@ -12,6 +13,9 @@ mod worker_service;
 pub(crate) use single_write_multi_read::SingleWriteMultiRead;
 pub(crate) use worker_connection_pool::{PartitionMapping, WorkerConnectionPool};
 
+pub use admission::{
+    AdmissionError, AdmissionStats, WorkerAdmissionConfig, WorkerAdmissionController,
+};
 pub use impl_coordinator_channel::CoordinatorChannelResult;
 pub use memory_monitor::{
     MemoryMonitorConfig, MemoryPressureState, MemorySnapshot, MemoryStatusMonitor,

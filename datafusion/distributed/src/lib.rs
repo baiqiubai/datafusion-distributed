@@ -74,9 +74,10 @@ pub use work_unit_feed::{
     DistributedWorkUnitFeedContext, WorkUnit, WorkUnitFeed, WorkUnitFeedProto, WorkUnitFeedProvider,
 };
 pub use worker::{
-    CoordinatorChannelResult, DefaultSessionBuilder, MappedWorkerSessionBuilder,
-    MappedWorkerSessionBuilderExt, MemoryMonitorConfig, MemoryPressureState, MemorySnapshot,
-    MemoryStatusMonitor, TaskData, Worker, WorkerQueryContext, WorkerSessionBuilder,
+    AdmissionError, AdmissionStats, CoordinatorChannelResult, DefaultSessionBuilder,
+    MappedWorkerSessionBuilder, MappedWorkerSessionBuilderExt, MemoryMonitorConfig,
+    MemoryPressureState, MemorySnapshot, MemoryStatusMonitor, TaskData, Worker,
+    WorkerAdmissionConfig, WorkerAdmissionController, WorkerQueryContext, WorkerSessionBuilder,
 };
 
 #[cfg(any(feature = "integration", test))]

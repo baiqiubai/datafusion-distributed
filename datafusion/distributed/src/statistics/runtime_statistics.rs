@@ -129,6 +129,14 @@ impl RuntimeStatistics {
                 }
             }
 
+            // A busy worker may defer sampling until ExecuteTask. Missing
+            // votes (or just empty votes from a subset) do not prove emptiness.
+            if rows_ready == 0 && partitions_reached_eos < total_partitions {
+                return Ok(Statistics {
+                    column_statistics: vec![ColumnStatistics::new_unknown(); n_cols],
+                    ..Statistics::default()
+                });
+            }
             if partitions_done == 0 {
                 return Ok(zero_stats(n_cols));
             }
@@ -244,5 +252,65 @@ fn zero_stats(n_cols: usize) -> Statistics {
                 byte_size: Precision::Exact(0),
             })
             .collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::stream;
+
+    #[tokio::test]
+    async fn deferred_partitions_are_not_known_empty() -> Result<()> {
+        let stats = sample_stats(2, vec![]).await?;
+        assert_eq!(stats.num_rows, Precision::Absent);
+        assert_eq!(stats.total_byte_size, Precision::Absent);
+        assert_eq!(stats.column_statistics.len(), 1);
+        assert_eq!(stats.column_statistics[0].null_count, Precision::Absent);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn empty_sample_is_exact_only_when_all_partitions_reach_eos() -> Result<()> {
+        let partial = sample_stats(2, vec![vote(0)]).await?;
+        assert_eq!(partial.num_rows, Precision::Absent);
+        let complete = sample_stats(2, vec![vote(0), vote(0)]).await?;
+        assert_eq!(complete.num_rows, Precision::Exact(0));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn partial_nonempty_sample_extrapolates_over_deferred_tasks() -> Result<()> {
+        let stats = sample_stats(2, vec![vote(3)]).await?;
+        assert_eq!(stats.num_rows, Precision::Inexact(6));
+        Ok(())
+    }
+
+    fn vote(rows: usize) -> LoadInfo {
+        LoadInfo {
+            rows_ready: rows,
+            per_column_bytes_ready: vec![rows * 8],
+            per_column_ndv_percentage: vec![0.0],
+            per_column_null_percentage: vec![0.0],
+            reached_eos: true,
+            ..Default::default()
+        }
+    }
+
+    async fn sample_stats(tasks: usize, votes: Vec<LoadInfo>) -> Result<Arc<Statistics>> {
+        let mut stats = RuntimeStatistics::default();
+        stats.start_sampling(
+            stream::iter(votes),
+            SamplingTopology {
+                n_cols: 1,
+                partition_count: 1,
+                task_count: tasks,
+            },
+            None,
+            1.0,
+            ExecutionPlanMetricsSet::new(),
+        )?;
+        stats.resolved().await?;
+        Ok(stats.get().unwrap())
     }
 }

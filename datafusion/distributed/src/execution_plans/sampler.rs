@@ -1,4 +1,4 @@
-use crate::common::{TreeNodeExt, require_one_child, vec_cast};
+use crate::common::{TreeNodeExt, catch_panic, require_one_child, vec_cast};
 use crate::{
     BytesCounterMetric, BytesMetricExt, GaugeMetricExt, LatencyMetricExt, LoadInfo, MaxGaugeMetric,
     MaxLatencyMetric, P50LatencyMetric,
@@ -105,9 +105,18 @@ impl SamplerExecMetrics {
 /// effects in a query's lifetime, and starting it renders the query non-retryable. Only call
 /// [SamplerGate::kick_off] after a worker has fully committed to being part of a query.
 pub(crate) struct SamplerGate {
-    sampling_start_tx_opt: Option<watch::Sender<bool>>,
+    sampling_start_tx_opt: Option<watch::Sender<SamplingMode>>,
     receivers: Vec<oneshot::Receiver<LoadInfo>>,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SamplingMode {
+    Pending,
+    Sample,
+    Deferred,
+}
+
+type SamplingErrorHandler = Arc<dyn Fn(DataFusionError) -> DataFusionError + Send + Sync>;
 
 impl SamplerGate {
     /// Takes the [LoadInfo] receivers. This function can only be called once, as subsequent calls
@@ -117,9 +126,17 @@ impl SamplerGate {
     }
 
     /// Kicks off the sampling. Once this is called, the query is no longer retryable.
-    pub(crate) fn kick_off(&self) {
-        if let Some(watch) = &self.sampling_start_tx_opt {
-            let _ = watch.send(true);
+    pub(crate) fn kick_off(&mut self, admit: impl FnOnce() -> bool) {
+        // A task without a sampler (or a duplicate kickoff) needs no slot.
+        if let Some(tx) = self.sampling_start_tx_opt.take()
+            && tx.receiver_count() > 0
+        {
+            let mode = if admit() {
+                SamplingMode::Sample
+            } else {
+                SamplingMode::Deferred
+            };
+            tx.send_replace(mode);
         }
     }
 }
@@ -164,6 +181,7 @@ impl SamplerExec {
     pub(crate) fn gate_for_first_sampler(
         plan: Arc<dyn ExecutionPlan>,
         ctx: Arc<TaskContext>,
+        on_error: Option<SamplingErrorHandler>,
     ) -> Result<SamplerGate> {
         let mut sampling_start_tx_opt = None;
         let mut receivers = vec![];
@@ -171,10 +189,13 @@ impl SamplerExec {
             let Some(sampler) = plan.downcast_ref::<SamplerExec>() else {
                 return Ok(TreeNodeRecursion::Continue);
             };
-            let (sampling_start_tx, sampling_start_rx) = watch::channel(false);
+            let (sampling_start_tx, sampling_start_rx) = watch::channel(SamplingMode::Pending);
             for partition_sampler in &sampler.partition_samplers {
-                let rx =
-                    partition_sampler.spawn_sampler(Arc::clone(&ctx), sampling_start_rx.clone())?;
+                let rx = partition_sampler.spawn_sampler(
+                    Arc::clone(&ctx),
+                    sampling_start_rx.clone(),
+                    on_error.clone(),
+                )?;
                 receivers.push(rx);
             }
             sampling_start_tx_opt = Some(sampling_start_tx);
@@ -249,7 +270,8 @@ impl PartitionSampler {
     fn spawn_sampler(
         &self,
         ctx: Arc<TaskContext>,
-        mut sampling_start_rx: watch::Receiver<bool>,
+        mut sampling_start_rx: watch::Receiver<SamplingMode>,
+        on_error: Option<SamplingErrorHandler>,
     ) -> Result<oneshot::Receiver<LoadInfo>> {
         let _ = self.kick_off_at.set(Instant::now());
         let (sampling_tx, sampling_rx) = oneshot::channel();
@@ -283,44 +305,63 @@ impl PartitionSampler {
         };
 
         let task = SpawnedTask::spawn(async move {
-            sampling_start_rx
-                .wait_for(|started| *started)
+            let mode = *sampling_start_rx
+                .wait_for(|mode| *mode != SamplingMode::Pending)
                 .await
                 .map_err(|_| exec_datafusion_err!("Sampling start gate closed before kickoff"))?;
 
-            // Instantiating an input stream may itself start executing upstream work. Do not do
-            // that until this worker has committed to sampling: a failed coordinator-channel
-            // attempt must remain retryable without consuming upstream resources.
-            let mut input_stream = input.execute(partition_idx, ctx)?.fuse();
-
-            // First, read at once all the RecordBatches that are ready to be yielded synchronously.
-            // Some downstream nodes will accumulate data in-memory, and will then yield several
-            // RecordBatches at once synchronously (without Poll::Pending gaps in between).
-            let Some(batches) = (&mut input_stream)
-                .ready_chunks(READY_CHUNK_LIMIT)
-                .next()
-                .await
-            else {
-                // The input produced nothing at all: the stream is exhausted, so this partition
-                // reached EOS with zero rows.
-                reporter.load_info.reached_eos = true;
-                reporter.report(&peek);
-                return Ok(peek.chain(input_stream).boxed());
-            };
-            let _guard = elapsed_compute.timer();
-
-            peek.reserve(batches.len());
-            first_batch_at.get_or_init(Instant::now);
-            for batch in batches {
-                peek.push(batch?);
+            if mode == SamplingMode::Deferred {
+                // Close the vote now so planning can finish. Even constructing
+                // the input stream can start work, so defer that to the first
+                // poll of the stream returned by an admitted ExecuteTask.
+                reporter.sampling_tx.take();
+                return Ok(async move { input.execute(partition_idx, ctx) }
+                    .try_flatten_stream()
+                    .boxed());
             }
-            // If the input stream is already terminated, every batch it will ever produce is now in
-            // `peek`, so this partition has reached EOS and its `rows_ready` / `bytes_ready` are
-            // final rather than a partial snapshot.
-            reporter.load_info.reached_eos = input_stream.is_terminated();
-            reporter.report(&peek);
 
-            Ok(peek.chain(input_stream).boxed())
+            let sample = async move {
+                // Instantiating an input stream may itself start executing upstream work. Do not do
+                // that until this worker has committed to sampling: a failed coordinator-channel
+                // attempt must remain retryable without consuming upstream resources.
+                let mut input_stream = input.execute(partition_idx, ctx)?.fuse();
+
+                // First, read at once all the RecordBatches that are ready to be yielded synchronously.
+                // Some downstream nodes will accumulate data in-memory, and will then yield several
+                // RecordBatches at once synchronously (without Poll::Pending gaps in between).
+                let Some(batches) = (&mut input_stream)
+                    .ready_chunks(READY_CHUNK_LIMIT)
+                    .next()
+                    .await
+                else {
+                    // The input produced nothing at all: the stream is exhausted, so this partition
+                    // reached EOS with zero rows.
+                    reporter.load_info.reached_eos = true;
+                    reporter.report(&peek);
+                    return Ok(peek.chain(input_stream).boxed());
+                };
+                let _guard = elapsed_compute.timer();
+
+                peek.reserve(batches.len());
+                first_batch_at.get_or_init(Instant::now);
+                for batch in batches {
+                    peek.push(batch?);
+                }
+                // If the input stream is already terminated, every batch it will ever produce is now in
+                // `peek`, so this partition has reached EOS and its `rows_ready` / `bytes_ready` are
+                // final rather than a partial snapshot.
+                reporter.load_info.reached_eos = input_stream.is_terminated();
+                reporter.report(&peek);
+
+                Ok::<_, DataFusionError>(peek.chain(input_stream).boxed())
+            };
+            match on_error {
+                Some(handle) => catch_panic(sample)
+                    .await
+                    .and_then(|result| result)
+                    .map_err(|err| handle(err)),
+                None => sample.await,
+            }
         });
 
         let stream = async move {
@@ -422,7 +463,7 @@ fn partition_output_rows(metrics_set: &MetricsSet, partition: usize) -> Option<u
 
 impl Drop for LoadInfoDropHandler {
     fn drop(&mut self) {
-        if self.omit.load(Ordering::Relaxed) {
+        if self.sampling_tx.is_none() || self.omit.load(Ordering::Relaxed) {
             return;
         }
         self.set_rows_pulled_from_leaf();

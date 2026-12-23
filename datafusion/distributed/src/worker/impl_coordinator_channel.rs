@@ -66,7 +66,7 @@ impl Worker {
 
         let (metrics_tx, metrics_rx) = oneshot::channel();
         let (dynamic_filters_tx, dynamic_filters_rx) = oneshot::channel();
-        let (dynamic_filters_error_tx, dynamic_filters_error_rx) = channel(1);
+        let (worker_error_tx, worker_error_rx) = channel(1);
 
         let task_data = || async {
             let mut cfg = SessionConfig::default()
@@ -134,9 +134,28 @@ impl Worker {
             .map_err(|e| exec_datafusion_err!("{e}"))?;
 
         let task_data = task_data_result.map_err(DataFusionError::Shared)?;
+        // Tie cleanup to this setup's tracker. A previous coordinator channel
+        // ending late cannot retire a replacement that reused the same key.
+        let admission_guard = self
+            .admission
+            .as_ref()
+            .map(|controller| controller.watch_task(key, &task_data.outcome_tracker));
+        let admission = self.admission.clone();
         let mut sampler_gate = SamplerExec::gate_for_first_sampler(
             Arc::clone(&task_data.base_plan),
             Arc::clone(&task_data.task_ctx),
+            admission.clone().map(|controller| {
+                let tracker = Arc::clone(&task_data.outcome_tracker);
+                let errors = worker_error_tx.clone();
+                Arc::new(move |err| {
+                    // The coordinator may never request this failed sampler's output.
+                    let err = Arc::new(err);
+                    let recorded = tracker.record_error(DataFusionError::Shared(Arc::clone(&err)));
+                    controller.remove_task(key, &tracker);
+                    let _ = errors.try_send(recorded);
+                    DataFusionError::Shared(err)
+                }) as _
+            }),
         )?;
         let load_info_rxs = sampler_gate.take_receivers();
 
@@ -209,7 +228,11 @@ impl Worker {
                         let _ = work_unit_senders.take();
                     }
                     CoordinatorToWorkerMsg::KickOffSampling => {
-                        sampler_gate.kick_off();
+                        sampler_gate.kick_off(|| {
+                            admission.as_ref().is_none_or(|controller| {
+                                controller.try_acquire_sampling(key, &task_data.outcome_tracker)
+                            })
+                        });
                     }
                     CoordinatorToWorkerMsg::ApplyDynamicFilter(filter) => {
                         let result = dynamic_filter_consumers
@@ -229,7 +252,7 @@ impl Worker {
                                 )
                             });
                         if let Err(error) = result {
-                            let _ = dynamic_filters_error_tx.try_send(error);
+                            let _ = worker_error_tx.try_send(error);
                             // Continue to read messages. Let the coordinator handle the error
                             // sent on the channel and gracefully terminate the worker.impl
                             continue;
@@ -238,7 +261,11 @@ impl Worker {
                 }
             }
 
-            // Cancel any dynamic filter producce streams that did not complete for any reason.
+            // Reject new requests and wake queued readers before final reporting.
+            // Existing streams retain their slot until their last guard drops.
+            drop(admission_guard);
+
+            // Cancel any dynamic filter producer streams that did not complete for any reason.
             // It's expected that dynamic filters should complete and send their updates before
             // task execution ends.
             producer_cancel_tx.send_replace(true);
@@ -350,14 +377,14 @@ impl Worker {
                 )
             }));
 
-        let dynamic_filters_error_stream = ReceiverStream::new(dynamic_filters_error_rx);
+        let worker_error_stream = ReceiverStream::new(worker_error_rx);
 
         let stream = select_all([
             produced_dynamic_filters_stream.map(Ok).boxed(),
             load_info_stream.map(Ok).boxed(),
             metrics_stream.map(Ok).boxed(),
             dynamic_filters_stream.map(Ok).boxed(),
-            dynamic_filters_error_stream.map(Err).boxed(),
+            worker_error_stream.map(Err).boxed(),
         ])
         .boxed();
 
@@ -445,12 +472,410 @@ fn build_task_completed_dynamic_filters(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::TaskKey;
-    use datafusion::arrow::datatypes::Schema;
+    use crate::test_utils::mock_exec::MockExec;
+    use crate::{
+        ExecuteTaskRequest, MemoryMonitorConfig, MemoryStatusMonitor, ProducerHead, TaskKey,
+        WorkerAdmissionConfig, WorkerAdmissionController,
+    };
+    use datafusion::arrow::datatypes::{Schema, SchemaRef};
+    use datafusion::arrow::record_batch::RecordBatch;
+    use datafusion::execution::SendableRecordBatchStream;
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
+    use datafusion::physical_expr::{EquivalenceProperties, Partitioning};
+    use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
     use datafusion::physical_plan::placeholder_row::PlaceholderRowExec;
+    use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+    use datafusion::physical_plan::{DisplayAs, DisplayFormatType, PlanProperties};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
     use url::Url;
     use uuid::Uuid;
+
+    #[tokio::test]
+    async fn sampling_transfers_one_slot_to_execution_under_memory_pressure() -> Result<()> {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(100));
+        let memory = MemoryConsumer::new("pressure").register(&pool);
+        let monitor = MemoryStatusMonitor::new(
+            pool,
+            100,
+            Duration::from_secs(1),
+            MemoryMonitorConfig::default(),
+        );
+        let controller = WorkerAdmissionController::new(
+            monitor,
+            WorkerAdmissionConfig {
+                max_active_tasks: 1,
+                queue_size: 0,
+                ..Default::default()
+            },
+        );
+        let worker = Worker::default().with_admission_controller(controller.clone());
+        let request = sampling_plan(0);
+        let key = request.task_key;
+        let (control, incoming) = channel(2);
+        let mut response = worker
+            .coordinator_channel(
+                HeaderMap::new(),
+                request,
+                ReceiverStream::new(incoming).boxed(),
+            )
+            .await?;
+        assert_eq!(controller.stats().active_tasks, 0);
+        control
+            .send(Ok(CoordinatorToWorkerMsg::KickOffSampling))
+            .await
+            .unwrap();
+        assert!(matches!(
+            response.stream.try_next().await?,
+            Some(WorkerToCoordinatorMsg::LoadInfo(_))
+        ));
+        assert_eq!(controller.stats().active_tasks, 1);
+
+        // Cached input must remain consumable even after crossing the threshold.
+        memory.try_grow(85)?;
+        let (mut outputs, _) = worker.execute_task(execute_request(key)).await?;
+        assert_eq!(controller.stats().active_tasks, 1);
+        let batches = outputs.remove(0).try_collect::<Vec<_>>().await?;
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].num_rows(), 1);
+        assert_eq!(controller.stats(), Default::default());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn busy_sampler_abstains_and_reads_input_after_normal_admission() -> Result<()> {
+        let controller = WorkerAdmissionController::new(
+            None,
+            WorkerAdmissionConfig {
+                max_active_tasks_per_query: 1,
+                ..Default::default()
+            },
+        );
+        let worker = Worker::default().with_admission_controller(controller.clone());
+        let (first, incoming) = channel(1);
+        let mut held = worker
+            .coordinator_channel(
+                HeaderMap::new(),
+                sampling_plan(0),
+                ReceiverStream::new(incoming).boxed(),
+            )
+            .await?;
+        first
+            .send(Ok(CoordinatorToWorkerMsg::KickOffSampling))
+            .await
+            .unwrap();
+        assert!(matches!(
+            held.stream.try_next().await?,
+            Some(WorkerToCoordinatorMsg::LoadInfo(_))
+        ));
+        let request = sampling_plan(1);
+        let key = request.task_key;
+        let (second, incoming) = channel(1);
+        let mut deferred = worker
+            .coordinator_channel(
+                HeaderMap::new(),
+                request,
+                ReceiverStream::new(incoming).boxed(),
+            )
+            .await?;
+        second
+            .send(Ok(CoordinatorToWorkerMsg::KickOffSampling))
+            .await
+            .unwrap();
+        let vote = tokio::time::timeout(Duration::from_secs(2), deferred.stream.try_next())
+            .await
+            .expect("sampling blocked planning")?;
+        assert!(matches!(vote, Some(WorkerToCoordinatorMsg::LoadInfoEos)));
+        assert_eq!(controller.stats().queued_tasks, 0);
+        assert_eq!(controller.stats().active_tasks, 1);
+        let mut execution = Box::pin(worker.execute_task(execute_request(key)));
+        assert!(execution.as_mut().now_or_never().is_none());
+        assert_eq!(controller.stats().queued_tasks, 1);
+        drop(first);
+        let (mut outputs, _) = tokio::time::timeout(Duration::from_secs(2), execution)
+            .await
+            .expect("channel closure did not free the sampling slot")?;
+        let batches = outputs.remove(0).try_collect::<Vec<_>>().await?;
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].num_rows(), 1);
+        assert_eq!(controller.stats(), Default::default());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sampling_failure_releases_slot_before_execute_task() -> Result<()> {
+        let controller = WorkerAdmissionController::new(None, Default::default());
+        let worker = Worker::default().with_admission_controller(controller.clone());
+        let mut request = sampling_plan(0);
+        // The inner sampler has no gate and fails synchronously on execute.
+        let MaybeEncoded::Decoded(inner) = request.plan else {
+            unreachable!()
+        };
+        request.plan = MaybeEncoded::Decoded(Arc::new(SamplerExec::new(inner)));
+        let (control, incoming) = channel(1);
+        let mut response = worker
+            .coordinator_channel(
+                HeaderMap::new(),
+                request,
+                ReceiverStream::new(incoming).boxed(),
+            )
+            .await?;
+        control
+            .send(Ok(CoordinatorToWorkerMsg::KickOffSampling))
+            .await
+            .unwrap();
+        let failed = tokio::time::timeout(Duration::from_secs(2), async {
+            while response.stream.try_next().await?.is_some() {}
+            Ok::<_, DataFusionError>(())
+        })
+        .await
+        .expect("sampling error did not reach the coordinator");
+        assert!(failed.is_err());
+        assert_eq!(controller.stats(), Default::default());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn execute_task_blocks_second_task_until_first_stream_releases() -> Result<()> {
+        let controller = WorkerAdmissionController::new(
+            None,
+            WorkerAdmissionConfig {
+                max_active_tasks: 1,
+                queue_size: 3,
+                ..Default::default()
+            },
+        );
+        let worker = Worker::default().with_admission_controller(controller.clone());
+        let request_a = plain_plan(0);
+        let key_a = request_a.task_key;
+        let (control_a, incoming_a) = channel(1);
+        let _response_a = worker
+            .coordinator_channel(
+                HeaderMap::new(),
+                request_a,
+                ReceiverStream::new(incoming_a).boxed(),
+            )
+            .await?;
+
+        let execute_counts = Arc::new(vec![AtomicUsize::new(0)]);
+        let plan_b: Arc<dyn ExecutionPlan> = Arc::new(
+            MockExec::new(vec![], Arc::new(Schema::empty()))
+                .with_use_task(false)
+                .with_execute_counts(Arc::clone(&execute_counts)),
+        );
+        let request_b = plan_request(1, plan_b);
+        let key_b = request_b.task_key;
+        let (control_b, incoming_b) = channel(1);
+        let _response_b = worker
+            .coordinator_channel(
+                HeaderMap::new(),
+                request_b,
+                ReceiverStream::new(incoming_b).boxed(),
+            )
+            .await?;
+
+        let (outputs_a, _) = worker.execute_task(execute_request(key_a)).await?;
+        assert_eq!(controller.stats().active_tasks, 1);
+        assert_eq!(controller.stats().queued_tasks, 0);
+
+        let mut execution_b = Box::pin(worker.execute_task(execute_request(key_b)));
+        assert!(execution_b.as_mut().now_or_never().is_none());
+        assert_eq!(controller.stats().active_tasks, 1);
+        assert_eq!(controller.stats().queued_tasks, 1);
+        assert_eq!(execute_counts[0].load(Ordering::SeqCst), 0);
+
+        drop(outputs_a);
+        let (outputs_b, _) = execution_b.now_or_never().unwrap()?;
+        assert_eq!(execute_counts[0].load(Ordering::SeqCst), 1);
+        assert_eq!(controller.stats().active_tasks, 1);
+        assert_eq!(controller.stats().queued_tasks, 0);
+        drop(outputs_b);
+        assert_eq!(controller.stats(), Default::default());
+        drop(control_a);
+        drop(control_b);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn execute_task_waits_for_memory_recovery_under_live_pool_pressure() -> Result<()> {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(100));
+        let memory = MemoryConsumer::new("pressure").register(&pool);
+        let monitor = MemoryStatusMonitor::new(
+            pool,
+            100,
+            Duration::from_secs(60),
+            MemoryMonitorConfig {
+                pod_memory_limit_bytes: Some(u64::MAX),
+                ..Default::default()
+            },
+        );
+        let controller = WorkerAdmissionController::new(monitor.clone(), Default::default());
+        let worker = Worker::default().with_admission_controller(controller.clone());
+        let request = plain_plan(0);
+        let key = request.task_key;
+        let (control, incoming) = channel(1);
+        let _response = worker
+            .coordinator_channel(
+                HeaderMap::new(),
+                request,
+                ReceiverStream::new(incoming).boxed(),
+            )
+            .await?;
+
+        memory.try_grow(85)?;
+        let mut execution = Box::pin(worker.execute_task(execute_request(key)));
+        assert!(execution.as_mut().now_or_never().is_none());
+        assert_eq!(controller.stats().active_tasks, 0);
+        assert_eq!(controller.stats().queued_tasks, 1);
+
+        memory.shrink(85);
+        monitor.start()?;
+        let (mut outputs, _) = tokio::time::timeout(Duration::from_secs(1), execution)
+            .await
+            .expect("memory recovery did not wake execute_task")?;
+        assert_eq!(controller.stats().active_tasks, 1);
+        assert_eq!(controller.stats().queued_tasks, 0);
+        let batches = outputs.remove(0).try_collect::<Vec<_>>().await?;
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].num_rows(), 1);
+        assert_eq!(controller.stats(), Default::default());
+        drop(control);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sampling_abstains_under_memory_pressure_and_runs_input_on_execute() -> Result<()> {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(100));
+        let memory = MemoryConsumer::new("pressure").register(&pool);
+        let monitor = MemoryStatusMonitor::new(
+            pool,
+            100,
+            Duration::from_secs(60),
+            MemoryMonitorConfig {
+                pod_memory_limit_bytes: Some(u64::MAX),
+                ..Default::default()
+            },
+        );
+        let controller = WorkerAdmissionController::new(
+            monitor,
+            WorkerAdmissionConfig {
+                max_active_tasks: 1,
+                queue_size: 3,
+                ..Default::default()
+            },
+        );
+        let worker = Worker::default().with_admission_controller(controller.clone());
+        let request = sampling_plan(0);
+        let key = request.task_key;
+        let (control, incoming) = channel(1);
+        let mut response = worker
+            .coordinator_channel(
+                HeaderMap::new(),
+                request,
+                ReceiverStream::new(incoming).boxed(),
+            )
+            .await?;
+
+        memory.try_grow(85)?;
+        control
+            .send(Ok(CoordinatorToWorkerMsg::KickOffSampling))
+            .await
+            .unwrap();
+        let vote = tokio::time::timeout(Duration::from_secs(2), response.stream.try_next())
+            .await
+            .expect("sampling abstention blocked planning")?;
+        assert!(matches!(vote, Some(WorkerToCoordinatorMsg::LoadInfoEos)));
+        assert_eq!(controller.stats().active_tasks, 0);
+        assert_eq!(controller.stats().queued_tasks, 0);
+
+        memory.shrink(85);
+        let (mut outputs, _) = worker.execute_task(execute_request(key)).await?;
+        assert_eq!(controller.stats().active_tasks, 1);
+        let batches = outputs.remove(0).try_collect::<Vec<_>>().await?;
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].num_rows(), 1);
+        assert_eq!(controller.stats(), Default::default());
+        drop(control);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn channel_close_releases_unexecuted_sampling_slot() -> Result<()> {
+        let controller = WorkerAdmissionController::new(
+            None,
+            WorkerAdmissionConfig {
+                max_active_tasks: 1,
+                queue_size: 3,
+                ..Default::default()
+            },
+        );
+        let worker = Worker::default().with_admission_controller(controller.clone());
+        let request = sampling_plan(0);
+        let (control, incoming) = channel(1);
+        let mut response = worker
+            .coordinator_channel(
+                HeaderMap::new(),
+                request,
+                ReceiverStream::new(incoming).boxed(),
+            )
+            .await?;
+        control
+            .send(Ok(CoordinatorToWorkerMsg::KickOffSampling))
+            .await
+            .unwrap();
+        assert!(matches!(
+            response.stream.try_next().await?,
+            Some(WorkerToCoordinatorMsg::LoadInfo(_))
+        ));
+        assert_eq!(controller.stats().active_tasks, 1);
+
+        drop(control);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while controller.stats().active_tasks != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("sampling slot was not released on channel close");
+        assert_eq!(controller.stats(), Default::default());
+        drop(response);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn execute_task_rolls_back_reservation_when_plan_execute_fails() -> Result<()> {
+        let controller = WorkerAdmissionController::new(
+            None,
+            WorkerAdmissionConfig {
+                max_active_tasks: 1,
+                queue_size: 3,
+                ..Default::default()
+            },
+        );
+        let worker = Worker::default().with_admission_controller(controller.clone());
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(FailingExecutePlan::new(3, 1));
+        let request = plan_request(0, plan);
+        let key = request.task_key;
+        let (control, incoming) = channel(1);
+        let _response = worker
+            .coordinator_channel(
+                HeaderMap::new(),
+                request,
+                ReceiverStream::new(incoming).boxed(),
+            )
+            .await?;
+
+        let mut execute = execute_request(key);
+        execute.target_partition_end = 3;
+        let error = match worker.execute_task(execute).await {
+            Ok(_) => panic!("failing partition execute must propagate"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("failed to execute"));
+        assert_eq!(controller.stats(), Default::default());
+        drop(control);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn coordinator_eos_releases_unexecuted_task() -> Result<()> {
@@ -492,5 +917,117 @@ mod tests {
         })
         .await
         .expect("completed task retained its context without cache maintenance")
+    }
+
+    fn sampling_plan(task_number: usize) -> SetPlanRequest {
+        let input = Arc::new(PlaceholderRowExec::new(Arc::new(Schema::empty())));
+        plan_request(task_number, Arc::new(SamplerExec::new(input)))
+    }
+
+    fn plain_plan(task_number: usize) -> SetPlanRequest {
+        plan_request(
+            task_number,
+            Arc::new(PlaceholderRowExec::new(Arc::new(Schema::empty()))),
+        )
+    }
+
+    fn plan_request(task_number: usize, plan: Arc<dyn ExecutionPlan>) -> SetPlanRequest {
+        SetPlanRequest {
+            task_key: TaskKey {
+                query_id: Uuid::nil(),
+                stage_id: 0,
+                task_number,
+            },
+            task_count: 2,
+            plan: MaybeEncoded::Decoded(plan),
+            dynamic_filter_remote_producer_ids: vec![],
+            work_unit_feed_declarations: vec![],
+            target_worker_url: Url::parse("http://worker.test").unwrap(),
+            query_start_time_ns: 0,
+        }
+    }
+
+    #[derive(Debug)]
+    struct FailingExecutePlan {
+        schema: SchemaRef,
+        properties: Arc<PlanProperties>,
+        fail_partition: usize,
+    }
+
+    impl FailingExecutePlan {
+        fn new(partitions: usize, fail_partition: usize) -> Self {
+            let schema = Arc::new(Schema::empty());
+            let properties = Arc::new(PlanProperties::new(
+                EquivalenceProperties::new(Arc::clone(&schema)),
+                Partitioning::UnknownPartitioning(partitions),
+                EmissionType::Incremental,
+                Boundedness::Bounded,
+            ));
+            Self {
+                schema,
+                properties,
+                fail_partition,
+            }
+        }
+    }
+
+    impl DisplayAs for FailingExecutePlan {
+        fn fmt_as(&self, _t: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            write!(f, "FailingExecutePlan")
+        }
+    }
+
+    impl ExecutionPlan for FailingExecutePlan {
+        fn name(&self) -> &'static str {
+            "FailingExecutePlan"
+        }
+
+        fn properties(&self) -> &Arc<PlanProperties> {
+            &self.properties
+        }
+
+        fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+            vec![]
+        }
+
+        fn apply_expressions(
+            &self,
+            _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+        ) -> Result<TreeNodeRecursion> {
+            Ok(TreeNodeRecursion::Continue)
+        }
+
+        fn with_new_children(
+            self: Arc<Self>,
+            children: Vec<Arc<dyn ExecutionPlan>>,
+        ) -> Result<Arc<dyn ExecutionPlan>> {
+            assert!(children.is_empty());
+            Ok(self)
+        }
+
+        fn execute(
+            &self,
+            partition: usize,
+            _context: Arc<TaskContext>,
+        ) -> Result<SendableRecordBatchStream> {
+            if partition == self.fail_partition {
+                return Err(exec_datafusion_err!(
+                    "partition {partition} failed to execute"
+                ));
+            }
+            Ok(Box::pin(RecordBatchStreamAdapter::new(
+                Arc::clone(&self.schema),
+                futures::stream::empty::<Result<RecordBatch>>(),
+            )))
+        }
+    }
+
+    fn execute_request(task_key: TaskKey) -> ExecuteTaskRequest {
+        ExecuteTaskRequest {
+            task_key,
+            target_partition_start: 0,
+            target_partition_end: 1,
+            producer_head: ProducerHead::None,
+        }
     }
 }

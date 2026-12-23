@@ -1,17 +1,18 @@
 use crate::common::OnceLockResult;
 use crate::common::now_ns;
+use crate::worker::admission::PartitionStreamGuard;
 use crate::{
     MaxLatencyMetric, ProducerHead, TaskCompletedDynamicFilters, TaskMetrics, TaskOutcome,
 };
 use datafusion::arrow::array::RecordBatch;
-use datafusion::common::{DataFusionError, Result};
+use datafusion::common::{DataFusionError, HashSet, Result};
 use datafusion::execution::TaskContext;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::metrics::{Metric, MetricValue, MetricsSet};
 use futures::{Stream, StreamExt, TryStreamExt, future, stream};
 use std::borrow::Cow;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::oneshot;
 
@@ -43,31 +44,49 @@ pub struct TaskData {
 #[derive(Debug, Default)]
 pub(super) struct TaskOutcomeTracker {
     first_error: OnceLock<Arc<DataFusionError>>,
-    finished_partitions: AtomicUsize,
+    // Different requests can overlap, and an idle task can be admitted again.
+    // Count an output partition only once across the entire plan lifetime.
+    finished_partitions: Mutex<HashSet<usize>>,
+    closed: AtomicBool,
 }
 
 impl TaskOutcomeTracker {
+    pub(super) fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+    }
+
+    pub(super) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire) || self.first_error.get().is_some()
+    }
+
+    pub(super) fn record_error(&self, err: DataFusionError) -> DataFusionError {
+        let err = match err {
+            DataFusionError::Shared(err) => err,
+            err => Arc::new(err),
+        };
+        let _ = self.first_error.set(Arc::clone(&err));
+        DataFusionError::Shared(err)
+    }
+
     /// Wraps a partition stream to record its errors and its end. Errors are passed on as
     /// [DataFusionError::Shared], so that the tracker can keep a reference to them.
     pub(super) fn track(
         self: &Arc<Self>,
+        partition: usize,
         stream: impl Stream<Item = Result<RecordBatch>> + Send + 'static,
+        guard: Option<PartitionStreamGuard>,
     ) -> impl Stream<Item = Result<RecordBatch>> + Send + 'static {
         let on_error = Arc::clone(self);
         let on_end = Arc::clone(self);
         let end_marker = stream::once(async move {
-            on_end.finished_partitions.fetch_add(1, Ordering::Release);
+            on_end.finished_partitions.lock().unwrap().insert(partition);
+            // Publish EOS before releasing the last stream. If the consumer
+            // stops early, dropping this unpolled future only drops the guard.
+            drop(guard);
             None
         });
         stream
-            .map_err(move |err| {
-                let err = match err {
-                    DataFusionError::Shared(err) => err,
-                    err => Arc::new(err),
-                };
-                let _ = on_error.first_error.set(Arc::clone(&err));
-                DataFusionError::Shared(err)
-            })
+            .map_err(move |err| on_error.record_error(err))
             .chain(end_marker.filter_map(future::ready))
     }
 
@@ -75,7 +94,7 @@ impl TaskOutcomeTracker {
     pub(super) fn outcome(&self, partition_count: usize) -> TaskOutcome<'_> {
         if let Some(err) = self.first_error.get() {
             TaskOutcome::Failed(err)
-        } else if self.finished_partitions.load(Ordering::Acquire) == partition_count {
+        } else if self.finished_partitions.lock().unwrap().len() == partition_count {
             TaskOutcome::Succeeded
         } else {
             TaskOutcome::Incomplete

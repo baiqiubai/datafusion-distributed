@@ -1,6 +1,6 @@
 use crate::protocol::LocalWorkerContext;
 use crate::worker::{MemoryStatusMonitor, SingleWriteMultiRead, WorkerSessionBuilder};
-use crate::{DefaultSessionBuilder, TaskData, TaskKey};
+use crate::{DefaultSessionBuilder, TaskData, TaskKey, WorkerAdmissionController};
 use datafusion::common::DataFusionError;
 use datafusion::execution::runtime_env::RuntimeEnv;
 use moka::future::Cache;
@@ -27,6 +27,7 @@ pub struct Worker {
     pub(crate) max_message_size: Option<usize>,
     pub(super) version: Cow<'static, str>,
     pub(crate) memory_monitor: Option<Arc<MemoryStatusMonitor>>,
+    pub(super) admission: Option<Arc<WorkerAdmissionController>>,
     pub(crate) status_heartbeat_interval: Duration,
     #[cfg(feature = "integration")]
     pub(super) coordinator_channels_running: Arc<AtomicUsize>,
@@ -42,6 +43,7 @@ impl Default for Worker {
             max_message_size: Some(usize::MAX),
             version: Cow::Borrowed(""),
             memory_monitor: None,
+            admission: None,
             status_heartbeat_interval: Duration::from_secs(1),
             #[cfg(feature = "integration")]
             coordinator_channels_running: Arc::new(AtomicUsize::new(0)),
@@ -92,6 +94,17 @@ impl Worker {
     /// Returns the version set by [Self::with_version].
     pub fn version(&self) -> &str {
         &self.version
+    }
+
+    /// Share one admission budget across all connections and worker clones.
+    pub fn with_admission_controller(mut self, controller: Arc<WorkerAdmissionController>) -> Self {
+        self.admission = Some(controller);
+        self
+    }
+
+    /// Current task and queue counts shared by all connections to this worker.
+    pub fn admission_stats(&self) -> Option<crate::AdmissionStats> {
+        self.admission.as_ref().map(|controller| controller.stats())
     }
 
     /// Sets the worker memory status monitor used by `WatchWorkerStatus`.
