@@ -138,6 +138,34 @@ memory waiters cannot observe recovery. A task that has already started may be
 re-admitted without rechecking memory so it can drain buffered output, while new
 tasks continue to wait for memory recovery.
 
+### Avoiding admission deadlocks
+
+Admission slots cover the full lifetime of a task's streams. RAII reservation and
+partition-stream guards release capacity on end-of-stream, stream error, early
+drop, or coordinator-channel teardown. A rejected slot is kept until channel
+cleanup so an old reservation cannot later roll back a replacement slot.
+
+The oldest query (ordered by the coordinator-assigned `query_seq`) may use the
+`(soft, hard]` headroom. Non-oldest queries wait at soft, so downstream tasks of
+many younger queries cannot fill the hard limit while their own upstream tasks
+wait behind them. If the oldest query reaches hard, it fails fast with
+`Overloaded`; it does not wait for `admission_wait_timeout`. Queued requests are
+served by query priority and FIFO within a query, and newly arriving requests or
+sampling requests cannot bypass existing waiters.
+
+Sampling is speculative and never exceeds soft. When no sampling slot is
+available, the sampler is deferred and its input runs only when a real
+`ExecuteTask` is admitted. Deferred samples are reported as unknown runtime
+statistics rather than empty stages; see
+[Worker admission and sampling](../advanced/08-adaptive-query-execution.md#worker-admission-and-sampling).
+
+Memory waiters use the recovery-bound configuration described above, and an
+already-started task can drain its own buffered output without being blocked by
+its memory check. These mechanisms avoid hold-and-wait stalls; they are not
+gang scheduling. If the oldest query's same-worker dependency depth exceeds the
+hard limit (or `hard - soft` is smaller than that depth), it fails fast with
+`Overloaded` instead of hanging until timeout.
+
 ## Worker errors
 
 Worker failures are returned to the coordinator as `DataFusionError`s. To preserve
