@@ -140,31 +140,128 @@ tasks continue to wait for memory recovery.
 
 ### Avoiding admission deadlocks
 
-Admission slots cover the full lifetime of a task's streams. RAII reservation and
-partition-stream guards release capacity on end-of-stream, stream error, early
-drop, or coordinator-channel teardown. A rejected slot is kept until channel
-cleanup so an old reservation cannot later roll back a replacement slot.
+Admission uses two worker-wide limits over active `TaskKey`s:
 
-The oldest query (ordered by the coordinator-assigned `query_seq`) may use the
-`(soft, hard]` headroom. Non-oldest queries wait at soft, so downstream tasks of
-many younger queries cannot fill the hard limit while their own upstream tasks
-wait behind them. If the oldest query reaches hard, it fails fast with
-`Overloaded`; it does not wait for `admission_wait_timeout`. Queued requests are
-served by query priority and FIFO within a query, and newly arriving requests or
-sampling requests cannot bypass existing waiters.
+- `soft_max_active_tasks` (`soft`) is the normal admission threshold.
+- `hard_max_active_tasks` (`hard`) is the absolute ceiling.
 
-Sampling is speculative and never exceeds soft. When no sampling slot is
-available, the sampler is deferred and its input runs only when a real
-`ExecuteTask` is admitted. Deferred samples are reported as unknown runtime
-statistics rather than empty stages; see
-[Worker admission and sampling](../advanced/08-adaptive-query-execution.md#worker-admission-and-sampling).
+When both limits are enabled, admission behaves as follows:
 
-Memory waiters use the recovery-bound configuration described above, and an
-already-started task can drain its own buffered output without being blocked by
-its memory check. These mechanisms avoid hold-and-wait stalls; they are not
-gang scheduling. If the oldest query's same-worker dependency depth exceeds the
-hard limit (or `hard - soft` is smaller than that depth), it fails fast with
-`Overloaded` instead of hanging until timeout.
+| Current active TaskKeys | Non-oldest query | Oldest query |
+|---|---|---|
+| `active < soft` | Admit | Admit |
+| `soft <= active < hard` | Wait | Admit (uses reserved headroom) |
+| `active >= hard` | Wait | `Overloaded` (fail fast) |
+
+The region `(soft, hard]` is reserved for the oldest query. It gives that
+query's upstream and downstream tasks room to progress while other queries are
+held back at `soft`.
+
+#### Example: a downstream task needs an upstream task on the same worker
+
+Suppose `soft=1`, `hard=2`, Q1 is the oldest query, and Q2 is a younger query.
+
+```text
+Q1 has two tasks on this worker:
+  A = upstream task
+  B = downstream task whose stream pulls input from A
+
+1. B is admitted.
+   active = 1  (reached soft)
+
+2. B's stream requests A on the same worker.
+   A belongs to Q1, which is the oldest query, so A may exceed soft.
+   A is admitted: active = 2 (reached hard).
+
+3. A produces rows -> B consumes them.
+   A and B finish, releasing both slots: active = 0.
+
+4. While active=1 or active=2, a request from Q2 arrives:
+   Q2 is not the oldest query and active >= soft -> Q2 waits.
+   Q2 cannot take the slot reserved for Q1.
+
+5. Separate case: if active=2 and Q1 requests a third task C,
+   the hard limit is reached -> Q1 receives Overloaded immediately
+   instead of waiting in the admission queue until timeout.
+```
+
+The key point is step 2: B can hold a slot while waiting for A, and A can still
+be admitted because Q1 is the oldest query and may use the reserved
+`(soft, hard]` headroom.
+
+#### Why `hard` fail-fast alone is not enough
+
+`hard` fail-fast and the reserved `(soft, hard]` headroom serve different
+purposes:
+
+- **`hard` fail-fast prevents an indefinite hang.** If the oldest query reaches
+  `hard` and still needs another slot, it fails immediately with `Overloaded`
+  instead of waiting until timeout. Its slots are released and the system keeps
+  making progress, but that query fails.
+- **`soft` plus oldest-query priority lets the query make progress instead of
+  failing.** Without `soft`, younger queries could occupy every slot up to
+  `hard` with their own downstream tasks. The oldest query's upstream task would
+  then arrive at `active == hard` and fail with `Overloaded` because of
+  unrelated younger work. `soft` stops younger queries from consuming the
+  reserved headroom:
+
+  ```text
+  Without soft reservation:
+    younger queries fill active up to hard
+    oldest query's upstream task arrives -> active == hard -> Overloaded
+    (no hang, but the oldest query fails)
+
+  With soft reservation:
+    younger queries stop at soft
+    oldest query's upstream task uses (soft, hard] -> admitted -> completes
+  ```
+
+The worker orders queries by `(query_seq, query_id)`: `query_seq` is the
+coordinator-assigned creation order and selects the oldest query; `query_id` is
+only the deterministic tie breaker. The oldest query gets priority access to the
+reserved headroom and to queued admission, while `hard` fail-fast remains the
+last-resort bound when the dependency depth cannot fit even in the reserved
+space.
+
+#### How the design breaks the cycle
+
+1. **Query ordering.** The coordinator assigns a monotonically increasing
+   `query_seq` to every query, shared by all of its stages and tasks. The worker
+   orders queries by `(query_seq, query_id)`. Tasks of the oldest query may use
+   `(soft, hard]`; younger queries stop at `soft`.
+
+2. **Priority queueing.** Requests that must wait are queued by query priority,
+   with FIFO ordering within one query. A newly arriving request cannot jump
+   ahead of an existing waiter, and sampling cannot bypass a non-empty waiting
+   queue.
+
+3. **Fail fast at hard.** The oldest query only waits below `hard`. When
+   `active == hard`, it receives `Overloaded` immediately instead of waiting for
+   `admission_wait_timeout`; its failed tasks release their slots and queued
+   requests are woken in priority order.
+
+4. **Sizing the headroom.** `hard - soft` should cover the deepest same-worker
+   upstream/downstream dependency chain of the oldest query. If that chain is
+   deeper than `hard`, or `hard - soft` is smaller than the chain depth while
+   younger queries occupy `soft`, the oldest query fails fast with `Overloaded`.
+   This is not gang scheduling; limits that are too small produce a fast failure
+   rather than a hang.
+
+5. **Speculative sampling stays below soft.** Sampling never uses the reserved
+   `(soft, hard]` headroom and is not allowed to bypass waiters. If no sampling
+   slot is available, sampling is deferred and its input runs only when a real
+   `ExecuteTask` is admitted. Deferred samples are reported as unknown runtime
+   statistics rather than empty stages, so dynamic planning does not collapse the
+   stage to one task.
+
+Slot lifetime guards and memory admission provide additional progress safety:
+RAII reservation and partition-stream guards release each slot on end-of-stream,
+stream error, early drop, or coordinator-channel teardown; rejected slots remain
+until channel cleanup so stale reservations cannot roll back replacement slots.
+Memory waiters require `admission_wait_timeout > cooldown + 2 * sample_interval`,
+and an already-started task may skip the memory check when re-admitted so its own
+buffered output can be drained. Ordinary queued requests can still time out
+under sustained memory pressure or when the hard limit stays saturated.
 
 ## Worker errors
 
