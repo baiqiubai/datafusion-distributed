@@ -60,7 +60,10 @@ pub(super) struct QueryCoordinator {
     completed_dynamic_filter_store: Option<Arc<Store<TaskCompletedDynamicFilters>>>,
     dynamic_filter_registry: Arc<DynamicFilterRegistry>,
     pub(super) spawner: Spawner,
+    query_seq: u64,
 }
+
+static NEXT_QUERY_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl QueryCoordinator {
     /// Builds a new [QueryCoordinator] scoped to a query.
@@ -83,6 +86,7 @@ impl QueryCoordinator {
             )),
             coordinator_to_worker_metrics: CoordinatorToWorkerMetrics::new(metrics_set),
             spawner,
+            query_seq: NEXT_QUERY_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         }
     }
 
@@ -107,6 +111,7 @@ impl QueryCoordinator {
             completed_dynamic_filter_store: &self.completed_dynamic_filter_store,
             dynamic_filter_registry: &self.dynamic_filter_registry,
             spawner: &self.spawner,
+            query_seq: self.query_seq,
         }
     }
 
@@ -136,6 +141,7 @@ pub(super) struct StageCoordinator<'a> {
     completed_dynamic_filter_store: &'a Option<Arc<Store<TaskCompletedDynamicFilters>>>,
     dynamic_filter_registry: &'a Arc<DynamicFilterRegistry>,
     spawner: &'a Spawner,
+    query_seq: u64,
 }
 
 impl<'a> StageCoordinator<'a> {
@@ -191,6 +197,7 @@ impl<'a> StageCoordinator<'a> {
                 work_unit_feed_declarations,
                 target_worker_url: URL_PLACEHOLDER.clone(),
                 query_start_time_ns: self.metrics.instantiation_time,
+                query_seq: self.query_seq,
             },
             coordinator_to_worker_tx: Mutex::new(None),
         };

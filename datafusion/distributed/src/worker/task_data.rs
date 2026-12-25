@@ -38,6 +38,8 @@ pub struct TaskData {
     pub(super) task_data_metrics: Arc<TaskDataMetrics>,
     /// Records how the task's partition streams end, to report the task's [TaskOutcome].
     pub(super) outcome_tracker: Arc<TaskOutcomeTracker>,
+    /// Coordinator-assigned query order used by admission priority.
+    pub(super) query_seq: u64,
 }
 
 /// Records the first error and the number of finished partition streams of a task.

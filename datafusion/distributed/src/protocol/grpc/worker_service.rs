@@ -289,6 +289,7 @@ fn decode_set_plan_request(request: pb::SetPlanRequest) -> Result<SetPlanRequest
         target_worker_url: parse_url(&request.target_worker_url, "target_worker_url")?,
         query_start_time_ns: request.query_start_time_ns as usize,
         dynamic_filter_remote_producer_ids: request.dynamic_filter_remote_producer_ids,
+        query_seq: request.query_seq,
     })
 }
 

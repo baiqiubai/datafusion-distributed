@@ -116,6 +116,8 @@ pub struct SetPlanRequest {
     /// Unix nanos when the query started as reported by the coordinator. Used for collecting temporal metrics
     /// relative to when the query was fired in the coordinator.
     pub query_start_time_ns: usize,
+    /// Coordinator-assigned query order; smaller values are older queries.
+    pub query_seq: u64,
 }
 
 pub struct WorkUnitBatch {

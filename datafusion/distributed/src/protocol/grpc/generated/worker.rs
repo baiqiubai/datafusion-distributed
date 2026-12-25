@@ -225,6 +225,9 @@ pub struct SetPlanRequest {
     /// Producer IDs whose updates must be reported to the coordinator for remote consumers.
     #[prost(uint64, repeated, tag = "8")]
     pub dynamic_filter_remote_producer_ids: ::prost::alloc::vec::Vec<u64>,
+    /// Coordinator-assigned query order; smaller values are older queries.
+    #[prost(uint64, tag = "9")]
+    pub query_seq: u64,
 }
 /// Nested message and enum types in `SetPlanRequest`.
 pub mod set_plan_request {

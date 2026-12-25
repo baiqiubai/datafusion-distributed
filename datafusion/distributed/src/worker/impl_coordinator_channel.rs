@@ -124,6 +124,7 @@ impl Worker {
                 },
                 task_data_metrics: Arc::new(TaskDataMetrics::new(request.query_start_time_ns)),
                 outcome_tracker: Default::default(),
+                query_seq: request.query_seq,
             })
         };
 
@@ -230,7 +231,11 @@ impl Worker {
                     CoordinatorToWorkerMsg::KickOffSampling => {
                         sampler_gate.kick_off(|| {
                             admission.as_ref().is_none_or(|controller| {
-                                controller.try_acquire_sampling(key, &task_data.outcome_tracker)
+                                controller.try_acquire_sampling(
+                                    key,
+                                    task_data.query_seq,
+                                    &task_data.outcome_tracker,
+                                )
                             })
                         });
                     }
@@ -501,14 +506,7 @@ mod tests {
             Duration::from_secs(1),
             MemoryMonitorConfig::default(),
         );
-        let controller = WorkerAdmissionController::new(
-            monitor,
-            WorkerAdmissionConfig {
-                max_active_tasks: 1,
-                queue_size: 0,
-                ..Default::default()
-            },
-        );
+        let controller = WorkerAdmissionController::new(monitor, admission_config(0, 1, 0));
         let worker = Worker::default().with_admission_controller(controller.clone());
         let request = sampling_plan(0);
         let key = request.task_key;
@@ -538,19 +536,17 @@ mod tests {
         let batches = outputs.remove(0).try_collect::<Vec<_>>().await?;
         assert_eq!(batches.len(), 1);
         assert_eq!(batches[0].num_rows(), 1);
-        assert_eq!(controller.stats(), Default::default());
+        let stats = controller.stats();
+        assert_eq!(stats.active_tasks, 0);
+        assert_eq!(stats.queued_tasks, 0);
+        assert_eq!(stats.rejected_total, 0);
+        assert_eq!(stats.peak_active_tasks, 1);
         Ok(())
     }
 
     #[tokio::test]
-    async fn busy_sampler_abstains_and_reads_input_after_normal_admission() -> Result<()> {
-        let controller = WorkerAdmissionController::new(
-            None,
-            WorkerAdmissionConfig {
-                max_active_tasks_per_query: 1,
-                ..Default::default()
-            },
-        );
+    async fn sampling_defers_at_soft_limit_but_execution_can_use_headroom() -> Result<()> {
+        let controller = WorkerAdmissionController::new(None, admission_config(1, 2, 256));
         let worker = Worker::default().with_admission_controller(controller.clone());
         let (first, incoming) = channel(1);
         let mut held = worker
@@ -588,23 +584,20 @@ mod tests {
         assert!(matches!(vote, Some(WorkerToCoordinatorMsg::LoadInfoEos)));
         assert_eq!(controller.stats().queued_tasks, 0);
         assert_eq!(controller.stats().active_tasks, 1);
-        let mut execution = Box::pin(worker.execute_task(execute_request(key)));
-        assert!(execution.as_mut().now_or_never().is_none());
-        assert_eq!(controller.stats().queued_tasks, 1);
-        drop(first);
-        let (mut outputs, _) = tokio::time::timeout(Duration::from_secs(2), execution)
-            .await
-            .expect("channel closure did not free the sampling slot")?;
+        // Both tasks belong to the oldest query. Only execution may exceed soft.
+        let (mut outputs, _) = worker.execute_task(execute_request(key)).await?;
+        assert_eq!(controller.stats().active_tasks, 2);
         let batches = outputs.remove(0).try_collect::<Vec<_>>().await?;
         assert_eq!(batches.len(), 1);
         assert_eq!(batches[0].num_rows(), 1);
-        assert_eq!(controller.stats(), Default::default());
+        assert_eq!(controller.stats().active_tasks, 1);
+        drop(first);
         Ok(())
     }
 
     #[tokio::test]
     async fn sampling_failure_releases_slot_before_execute_task() -> Result<()> {
-        let controller = WorkerAdmissionController::new(None, Default::default());
+        let controller = WorkerAdmissionController::new(None, admission_config(0, 1, 256));
         let worker = Worker::default().with_admission_controller(controller.clone());
         let mut request = sampling_plan(0);
         // The inner sampler has no gate and fails synchronously on execute.
@@ -631,20 +624,17 @@ mod tests {
         .await
         .expect("sampling error did not reach the coordinator");
         assert!(failed.is_err());
-        assert_eq!(controller.stats(), Default::default());
+        let stats = controller.stats();
+        assert_eq!(stats.active_tasks, 0);
+        assert_eq!(stats.queued_tasks, 0);
+        assert_eq!(stats.rejected_total, 0);
+        assert_eq!(stats.peak_active_tasks, 1);
         Ok(())
     }
 
     #[tokio::test]
     async fn execute_task_blocks_second_task_until_first_stream_releases() -> Result<()> {
-        let controller = WorkerAdmissionController::new(
-            None,
-            WorkerAdmissionConfig {
-                max_active_tasks: 1,
-                queue_size: 3,
-                ..Default::default()
-            },
-        );
+        let controller = WorkerAdmissionController::new(None, admission_config(1, 2, 3));
         let worker = Worker::default().with_admission_controller(controller.clone());
         let request_a = plain_plan(0);
         let key_a = request_a.task_key;
@@ -663,7 +653,9 @@ mod tests {
                 .with_use_task(false)
                 .with_execute_counts(Arc::clone(&execute_counts)),
         );
-        let request_b = plan_request(1, plan_b);
+        let mut request_b = plan_request(1, plan_b);
+        request_b.task_key.query_id = Uuid::from_u128(2);
+        request_b.query_seq = 2;
         let key_b = request_b.task_key;
         let (control_b, incoming_b) = channel(1);
         let _response_b = worker
@@ -690,7 +682,11 @@ mod tests {
         assert_eq!(controller.stats().active_tasks, 1);
         assert_eq!(controller.stats().queued_tasks, 0);
         drop(outputs_b);
-        assert_eq!(controller.stats(), Default::default());
+        let stats = controller.stats();
+        assert_eq!(stats.active_tasks, 0);
+        assert_eq!(stats.queued_tasks, 0);
+        assert_eq!(stats.rejected_total, 0);
+        assert_eq!(stats.peak_active_tasks, 1);
         drop(control_a);
         drop(control_b);
         Ok(())
@@ -709,7 +705,8 @@ mod tests {
                 ..Default::default()
             },
         );
-        let controller = WorkerAdmissionController::new(monitor.clone(), Default::default());
+        let controller =
+            WorkerAdmissionController::new(monitor.clone(), admission_config(0, 0, 256));
         let worker = Worker::default().with_admission_controller(controller.clone());
         let request = plain_plan(0);
         let key = request.task_key;
@@ -738,7 +735,11 @@ mod tests {
         let batches = outputs.remove(0).try_collect::<Vec<_>>().await?;
         assert_eq!(batches.len(), 1);
         assert_eq!(batches[0].num_rows(), 1);
-        assert_eq!(controller.stats(), Default::default());
+        let stats = controller.stats();
+        assert_eq!(stats.active_tasks, 0);
+        assert_eq!(stats.queued_tasks, 0);
+        assert_eq!(stats.rejected_total, 0);
+        assert_eq!(stats.peak_active_tasks, 1);
         drop(control);
         Ok(())
     }
@@ -756,14 +757,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let controller = WorkerAdmissionController::new(
-            monitor,
-            WorkerAdmissionConfig {
-                max_active_tasks: 1,
-                queue_size: 3,
-                ..Default::default()
-            },
-        );
+        let controller = WorkerAdmissionController::new(monitor, admission_config(1, 2, 3));
         let worker = Worker::default().with_admission_controller(controller.clone());
         let request = sampling_plan(0);
         let key = request.task_key;
@@ -794,21 +788,18 @@ mod tests {
         let batches = outputs.remove(0).try_collect::<Vec<_>>().await?;
         assert_eq!(batches.len(), 1);
         assert_eq!(batches[0].num_rows(), 1);
-        assert_eq!(controller.stats(), Default::default());
+        let stats = controller.stats();
+        assert_eq!(stats.active_tasks, 0);
+        assert_eq!(stats.queued_tasks, 0);
+        assert_eq!(stats.rejected_total, 0);
+        assert_eq!(stats.peak_active_tasks, 1);
         drop(control);
         Ok(())
     }
 
     #[tokio::test]
     async fn channel_close_releases_unexecuted_sampling_slot() -> Result<()> {
-        let controller = WorkerAdmissionController::new(
-            None,
-            WorkerAdmissionConfig {
-                max_active_tasks: 1,
-                queue_size: 3,
-                ..Default::default()
-            },
-        );
+        let controller = WorkerAdmissionController::new(None, admission_config(1, 2, 3));
         let worker = Worker::default().with_admission_controller(controller.clone());
         let request = sampling_plan(0);
         let (control, incoming) = channel(1);
@@ -837,21 +828,18 @@ mod tests {
         })
         .await
         .expect("sampling slot was not released on channel close");
-        assert_eq!(controller.stats(), Default::default());
+        let stats = controller.stats();
+        assert_eq!(stats.active_tasks, 0);
+        assert_eq!(stats.queued_tasks, 0);
+        assert_eq!(stats.rejected_total, 0);
+        assert_eq!(stats.peak_active_tasks, 1);
         drop(response);
         Ok(())
     }
 
     #[tokio::test]
     async fn execute_task_rolls_back_reservation_when_plan_execute_fails() -> Result<()> {
-        let controller = WorkerAdmissionController::new(
-            None,
-            WorkerAdmissionConfig {
-                max_active_tasks: 1,
-                queue_size: 3,
-                ..Default::default()
-            },
-        );
+        let controller = WorkerAdmissionController::new(None, admission_config(1, 2, 3));
         let worker = Worker::default().with_admission_controller(controller.clone());
         let plan: Arc<dyn ExecutionPlan> = Arc::new(FailingExecutePlan::new(3, 1));
         let request = plan_request(0, plan);
@@ -872,6 +860,45 @@ mod tests {
             Err(error) => error,
         };
         assert!(error.to_string().contains("failed to execute"));
+        let stats = controller.stats();
+        assert_eq!(stats.active_tasks, 0);
+        assert_eq!(stats.queued_tasks, 0);
+        assert_eq!(stats.rejected_total, 0);
+        assert_eq!(stats.peak_active_tasks, 1);
+        drop(control);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn execute_task_rejects_invalid_partition_ranges_before_admission() -> Result<()> {
+        let controller = WorkerAdmissionController::new(None, admission_config(1, 2, 3));
+        let worker = Worker::default().with_admission_controller(controller.clone());
+        let request = plain_plan(0);
+        let key = request.task_key;
+        let (control, incoming) = channel(1);
+        let _response = worker
+            .coordinator_channel(
+                HeaderMap::new(),
+                request,
+                ReceiverStream::new(incoming).boxed(),
+            )
+            .await?;
+
+        for (start, end) in [(2, 1), (0, 2)] {
+            let mut execute = execute_request(key);
+            execute.target_partition_start = start;
+            execute.target_partition_end = end;
+            assert!(
+                worker.execute_task(execute).await.is_err(),
+                "partition range {start}..{end} must be rejected"
+            );
+            assert_eq!(controller.stats(), Default::default());
+        }
+        let mut empty = execute_request(key);
+        empty.target_partition_start = 0;
+        empty.target_partition_end = 0;
+        let (outputs, _) = worker.execute_task(empty).await?;
+        assert!(outputs.is_empty());
         assert_eq!(controller.stats(), Default::default());
         drop(control);
         Ok(())
@@ -894,6 +921,7 @@ mod tests {
             work_unit_feed_declarations: vec![],
             target_worker_url: Url::parse("http://worker.test").unwrap(),
             query_start_time_ns: 0,
+            query_seq: 1,
         };
         let (control, incoming) = channel(1);
         let response = worker
@@ -944,6 +972,16 @@ mod tests {
             work_unit_feed_declarations: vec![],
             target_worker_url: Url::parse("http://worker.test").unwrap(),
             query_start_time_ns: 0,
+            query_seq: 1,
+        }
+    }
+
+    fn admission_config(soft: usize, hard: usize, queue_size: usize) -> WorkerAdmissionConfig {
+        WorkerAdmissionConfig {
+            soft_max_active_tasks: soft,
+            hard_max_active_tasks: hard,
+            queue_size,
+            ..Default::default()
         }
     }
 

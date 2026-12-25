@@ -1,32 +1,38 @@
 use super::task_data::TaskOutcomeTracker;
 use crate::{MemoryStatusMonitor, TaskKey, TaskOutcome};
-use datafusion::common::{DataFusionError, HashMap};
-use std::collections::VecDeque;
+use datafusion::common::{DataFusionError, HashMap, config_err};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex, Once, Weak};
 use std::time::Duration;
 use tokio::sync::watch;
 use uuid::Uuid;
 
-/// Limits apply to distinct task keys. Every wait has a finite deadline since
-/// an upstream task can be needed by a downstream task already holding a slot.
+const DEFAULT_SOFT_MAX_ACTIVE_TASKS: usize = 32;
+const DEFAULT_HARD_MAX_ACTIVE_TASKS: usize = 64;
+
+/// Each active task key occupies one task admission slot.
 #[derive(Clone, Debug)]
 pub struct WorkerAdmissionConfig {
-    /// Maximum active tasks across queries on this worker. Zero is unlimited.
-    pub max_active_tasks: usize,
-    /// Maximum active tasks per query on this worker. Zero is unlimited.
-    pub max_active_tasks_per_query: usize,
-    /// Number of distinct task keys that may wait. Zero disables queuing.
+    /// Soft threshold for normal (non-oldest) queries, in active TaskKey count.
+    /// Zero disables the soft admission threshold (hard-only mode).
+    pub soft_max_active_tasks: usize,
+    /// Absolute hard limit, in active TaskKey count. The oldest query may
+    /// exceed the soft limit up to this value. Must be greater than or equal
+    /// to `soft_max_active_tasks`; set both limits to zero to disable
+    /// task-count admission.
+    pub hard_max_active_tasks: usize,
+    /// Maximum number of waiting task keys across all queries.
     pub queue_size: usize,
-    /// Maximum time one ExecuteTask request may wait for a slot.
+    /// Maximum time one ExecuteTask request may wait for admission.
     pub admission_wait_timeout: Duration,
 }
 
 impl Default for WorkerAdmissionConfig {
     fn default() -> Self {
         Self {
-            max_active_tasks: 0,
-            max_active_tasks_per_query: 0,
+            soft_max_active_tasks: DEFAULT_SOFT_MAX_ACTIVE_TASKS,
+            hard_max_active_tasks: DEFAULT_HARD_MAX_ACTIVE_TASKS,
             queue_size: 256,
             admission_wait_timeout: Duration::from_secs(30),
         }
@@ -38,6 +44,7 @@ pub enum AdmissionError {
     QueueFull,
     Timeout,
     TaskFinished,
+    Overloaded,
 }
 
 impl fmt::Display for AdmissionError {
@@ -46,6 +53,7 @@ impl fmt::Display for AdmissionError {
             Self::QueueFull => "worker admission queue full",
             Self::Timeout => "worker admission wait timed out",
             Self::TaskFinished => "worker task closed or already finished",
+            Self::Overloaded => "worker admission hard limit exceeded",
         })
     }
 }
@@ -56,7 +64,7 @@ impl From<AdmissionError> for DataFusionError {
     fn from(error: AdmissionError) -> Self {
         match error {
             AdmissionError::TaskFinished => Self::Execution(error.to_string()),
-            AdmissionError::QueueFull | AdmissionError::Timeout => {
+            AdmissionError::QueueFull | AdmissionError::Timeout | AdmissionError::Overloaded => {
                 Self::ResourcesExhausted(error.to_string())
             }
         }
@@ -67,27 +75,64 @@ impl From<AdmissionError> for DataFusionError {
 pub struct AdmissionStats {
     pub active_tasks: usize,
     pub queued_tasks: usize,
-    /// Requests rejected because the queue was full or their wait timed out.
+    /// Highest number of simultaneously active task slots observed so far.
+    pub peak_active_tasks: usize,
+    /// Requests rejected because the queue was full, their wait timed out, or
+    /// they exceeded the hard admission limit.
     pub rejected_total: u64,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct QueryPriority {
+    /// Coordinator-assigned query order; smaller is older.
+    pub query_seq: u64,
+    /// Tie breaker when query_seq is equal; taken from TaskKey.
+    pub query_id: Uuid,
+}
+
+impl QueryPriority {
+    fn new(query_seq: u64, key: TaskKey) -> Self {
+        Self {
+            query_seq,
+            query_id: key.query_id,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AdmissionDecision {
+    Admit,
+    Wait,
+    Reject(AdmissionError),
+}
+
+type WaitingSender = watch::Sender<Option<Result<(), AdmissionError>>>;
+type WaitingReady = Vec<(WaitingSender, Result<(), AdmissionError>)>;
 
 #[derive(Default)]
 struct AdmissionState {
     worker_active: usize,
     per_query_active: HashMap<Uuid, usize>,
+    active_queries: BTreeSet<QueryPriority>,
+    query_priorities: HashMap<Uuid, QueryPriority>,
+    waiting_queries: BTreeMap<QueryPriority, VecDeque<TaskKey>>,
+    queued_task_count: usize,
     task_slots: HashMap<TaskKey, TaskSlot>,
-    waiters: VecDeque<TaskKey>,
+    peak_active_tasks: usize,
     rejected_total: u64,
 }
 
 enum TaskState {
-    // Each request subscribes before releasing the state lock. A single
-    // notification admits them all. Closing the sender alone means failure.
-    Waiting(watch::Sender<()>),
+    // Each request subscribes before releasing the state lock. The sender
+    // carries `None` until the task is admitted or rejected.
+    Waiting(WaitingSender),
     // Speculative input is running or buffered. The first ExecuteTask
     // takes over this slot without checking memory a second time.
     Sampling,
     Active,
+    // Keep the decision until channel teardown. Outstanding reservations
+    // from this wait must never roll back a new slot for the same tracker.
+    Rejected(AdmissionError),
     Finished,
 }
 
@@ -114,18 +159,36 @@ pub struct WorkerAdmissionController {
 }
 
 impl WorkerAdmissionController {
-    /// May be constructed before the runtime starts. With no monitor only
-    /// concurrency limits and the bounded wait queue apply.
+    /// May be constructed before the runtime starts. Use [Self::try_new]
+    /// for operator-supplied limits.
+    ///
+    /// # Panics
+    /// Panics when the configured limits are invalid for this worker.
     pub fn new(
         monitor: impl Into<Option<Arc<MemoryStatusMonitor>>>,
         cfg: WorkerAdmissionConfig,
     ) -> Arc<Self> {
-        Arc::new(Self {
+        Self::try_new(monitor, cfg).expect("invalid worker admission configuration")
+    }
+
+    /// Validate the configured soft/hard task budgets.
+    pub fn try_new(
+        monitor: impl Into<Option<Arc<MemoryStatusMonitor>>>,
+        cfg: WorkerAdmissionConfig,
+    ) -> Result<Arc<Self>, DataFusionError> {
+        if cfg.hard_max_active_tasks < cfg.soft_max_active_tasks {
+            return config_err!(
+                "worker hard task limit ({}) must be greater than or equal to soft task limit ({})",
+                cfg.hard_max_active_tasks,
+                cfg.soft_max_active_tasks
+            );
+        }
+        Ok(Arc::new(Self {
             monitor: monitor.into(),
             watcher: Once::new(),
             cfg,
             state: Mutex::new(AdmissionState::default()),
-        })
+        }))
     }
 
     // Subscribe before the first memory check so a recovery between the
@@ -154,30 +217,144 @@ impl WorkerAdmissionController {
         let state = self.state.lock().unwrap();
         AdmissionStats {
             active_tasks: state.worker_active,
-            queued_tasks: state.waiters.len(),
+            queued_tasks: state.queued_task_count,
+            peak_active_tasks: state.peak_active_tasks,
             rejected_total: state.rejected_total,
         }
     }
 
-    fn can_admit(&self, state: &AdmissionState, key: TaskKey) -> bool {
-        let cfg = &self.cfg;
-        (cfg.max_active_tasks == 0 || state.worker_active < cfg.max_active_tasks)
-            && (cfg.max_active_tasks_per_query == 0
-                || state
-                    .per_query_active
-                    .get(&key.query_id)
-                    .copied()
-                    .unwrap_or(0)
-                    < cfg.max_active_tasks_per_query)
-            && self
-                .monitor
-                .as_ref()
-                .is_none_or(|monitor| monitor.check_admission_memory())
+    fn memory_allows_admission(&self) -> bool {
+        self.monitor
+            .as_ref()
+            .is_none_or(|monitor| monitor.check_admission_memory())
     }
 
-    fn activate_task(state: &mut AdmissionState, key: TaskKey) {
+    fn soft_limit_reached(&self, state: &AdmissionState) -> bool {
+        self.cfg.soft_max_active_tasks != 0 && state.worker_active >= self.cfg.soft_max_active_tasks
+    }
+
+    fn hard_limit_reached(&self, state: &AdmissionState) -> bool {
+        self.cfg.hard_max_active_tasks != 0 && state.worker_active >= self.cfg.hard_max_active_tasks
+    }
+
+    fn decide_admission(
+        &self,
+        state: &AdmissionState,
+        priority: QueryPriority,
+    ) -> AdmissionDecision {
+        if !self.memory_allows_admission() {
+            return AdmissionDecision::Wait;
+        }
+
+        // A newly arriving query may precede both local sets.
+        let oldest = state.active_queries.first().is_none_or(|p| priority <= *p)
+            && state
+                .waiting_queries
+                .keys()
+                .next()
+                .is_none_or(|p| priority <= *p);
+        let hard_reached = self.hard_limit_reached(state);
+        if oldest {
+            // Waiting for a slot held by this query's downstream tasks
+            // could block the entire pipeline.
+            if hard_reached {
+                return AdmissionDecision::Reject(AdmissionError::Overloaded);
+            }
+        } else if self.soft_limit_reached(state) || hard_reached {
+            return AdmissionDecision::Wait;
+        }
+        AdmissionDecision::Admit
+    }
+
+    fn register_query_priority(
+        state: &mut AdmissionState,
+        key: TaskKey,
+        priority: QueryPriority,
+    ) -> Result<(), AdmissionError> {
+        match state.query_priorities.get(&key.query_id).copied() {
+            Some(existing) if existing.query_seq != priority.query_seq => {
+                Err(AdmissionError::TaskFinished)
+            }
+            Some(_) => Ok(()),
+            None => {
+                state.query_priorities.insert(key.query_id, priority);
+                Ok(())
+            }
+        }
+    }
+
+    fn cleanup_query_priority(state: &mut AdmissionState, query_id: Uuid) {
+        let Some(priority) = state.query_priorities.get(&query_id).copied() else {
+            return;
+        };
+        if state.per_query_active.get(&query_id).copied().unwrap_or(0) == 0
+            && !state.waiting_queries.contains_key(&priority)
+        {
+            state.query_priorities.remove(&query_id);
+        }
+    }
+
+    fn priority_for_key(state: &AdmissionState, key: TaskKey) -> Option<QueryPriority> {
+        state
+            .query_priorities
+            .get(&key.query_id)
+            .copied()
+            .or_else(|| {
+                state
+                    .waiting_queries
+                    .iter()
+                    .find_map(|(priority, queue)| queue.contains(&key).then_some(*priority))
+            })
+    }
+
+    fn activate_task(state: &mut AdmissionState, key: TaskKey, priority: QueryPriority) {
         state.worker_active += 1;
+        state.peak_active_tasks = state.peak_active_tasks.max(state.worker_active);
         *state.per_query_active.entry(key.query_id).or_default() += 1;
+        state.active_queries.insert(priority);
+    }
+
+    fn deactivate_task(state: &mut AdmissionState, key: TaskKey) {
+        state.worker_active -= 1;
+        let active = state
+            .per_query_active
+            .get_mut(&key.query_id)
+            .expect("active query");
+        *active -= 1;
+        if *active == 0 {
+            state.per_query_active.remove(&key.query_id);
+            if let Some(priority) = state.query_priorities.get(&key.query_id).copied() {
+                state.active_queries.remove(&priority);
+            }
+        }
+        Self::cleanup_query_priority(state, key.query_id);
+    }
+
+    fn remove_waiter(state: &mut AdmissionState, key: TaskKey, priority: QueryPriority) {
+        let mut removed = false;
+        let mut empty = false;
+        if let Some(queue) = state.waiting_queries.get_mut(&priority) {
+            if let Some(position) = queue.iter().position(|queued| *queued == key) {
+                queue.remove(position);
+                removed = true;
+            }
+            empty = queue.is_empty();
+        }
+        if removed {
+            state.queued_task_count = state.queued_task_count.saturating_sub(1);
+        }
+        if empty {
+            state.waiting_queries.remove(&priority);
+        }
+        if removed {
+            Self::cleanup_query_priority(state, key.query_id);
+        }
+    }
+
+    fn send_ready(ready: WaitingReady) {
+        for (result_tx, result) in ready {
+            let _ = result_tx.send(Some(result));
+        }
     }
 
     // Planning must not wait for a permit held by another sampler whose
@@ -185,16 +362,23 @@ impl WorkerAdmissionController {
     pub(super) fn try_acquire_sampling(
         &self,
         key: TaskKey,
+        query_seq: u64,
         tracker: &Arc<TaskOutcomeTracker>,
     ) -> bool {
+        let priority = QueryPriority::new(query_seq, key);
         let mut state = self.state.lock().unwrap();
+        // Sampling is speculative. Keep the space above soft for execution,
+        // even when this sampler belongs to the oldest query.
         if tracker.is_closed()
             || state.task_slots.contains_key(&key)
-            || !self.can_admit(&state, key)
+            || self.soft_limit_reached(&state)
+            || self.hard_limit_reached(&state)
+            || !self.memory_allows_admission()
+            || Self::register_query_priority(&mut state, key, priority).is_err()
         {
             return false;
         }
-        Self::activate_task(&mut state, key);
+        Self::activate_task(&mut state, key, priority);
         state.task_slots.insert(
             key,
             TaskSlot {
@@ -209,12 +393,15 @@ impl WorkerAdmissionController {
     pub(super) async fn acquire(
         self: &Arc<Self>,
         key: TaskKey,
+        query_seq: u64,
         tracker: Arc<TaskOutcomeTracker>,
         partition_count: usize,
         stream_count: usize,
     ) -> Result<StreamReservation, AdmissionError> {
         debug_assert!(stream_count > 0);
         self.ensure_memory_watcher();
+        let priority = QueryPriority::new(query_seq, key);
+
         let receiver = {
             let mut state = self.state.lock().unwrap();
             if tracker.is_closed()
@@ -227,8 +414,9 @@ impl WorkerAdmissionController {
                     return Err(AdmissionError::TaskFinished);
                 }
                 let rx = match &slot.state {
+                    TaskState::Rejected(err) => return Err(*err),
                     TaskState::Finished => return Err(AdmissionError::TaskFinished),
-                    TaskState::Waiting(tx) => Some(tx.subscribe()),
+                    TaskState::Waiting(result_tx) => Some(result_tx.subscribe()),
                     TaskState::Sampling => {
                         slot.state = TaskState::Active;
                         None
@@ -238,24 +426,41 @@ impl WorkerAdmissionController {
                 slot.streams += stream_count;
                 rx
             } else {
-                let (status, rx) = if self.can_admit(&state, key) {
-                    Self::activate_task(&mut state, key);
-                    (TaskState::Active, None)
-                } else {
-                    if state.waiters.len() >= self.cfg.queue_size {
-                        state.rejected_total += 1;
-                        return Err(AdmissionError::QueueFull);
+                Self::register_query_priority(&mut state, key, priority)?;
+                let (slot_state, rx) = match self.decide_admission(&state, priority) {
+                    AdmissionDecision::Admit => {
+                        Self::activate_task(&mut state, key, priority);
+                        (TaskState::Active, None)
                     }
-                    let (tx, rx) = watch::channel(());
-                    state.waiters.push_back(key);
-                    (TaskState::Waiting(tx), Some(rx))
+                    AdmissionDecision::Reject(err) => {
+                        state.rejected_total += 1;
+                        Self::cleanup_query_priority(&mut state, key.query_id);
+                        return Err(err);
+                    }
+                    AdmissionDecision::Wait => {
+                        if self.cfg.queue_size == 0
+                            || state.queued_task_count >= self.cfg.queue_size
+                        {
+                            state.rejected_total += 1;
+                            Self::cleanup_query_priority(&mut state, key.query_id);
+                            return Err(AdmissionError::QueueFull);
+                        }
+                        let (result_tx, rx) = watch::channel(None);
+                        state
+                            .waiting_queries
+                            .entry(priority)
+                            .or_default()
+                            .push_back(key);
+                        state.queued_task_count += 1;
+                        (TaskState::Waiting(result_tx), Some(rx))
+                    }
                 };
                 state.task_slots.insert(
                     key,
                     TaskSlot {
                         owner: Arc::downgrade(&tracker),
                         streams: stream_count,
-                        state: status,
+                        state: slot_state,
                     },
                 );
                 rx
@@ -274,10 +479,19 @@ impl WorkerAdmissionController {
             remaining: stream_count,
         };
         if let Some(mut rx) = receiver {
-            match tokio::time::timeout(self.cfg.admission_wait_timeout, rx.changed()).await {
-                Ok(Ok(())) => {}
-                Ok(Err(_)) => return Err(AdmissionError::TaskFinished),
-                Err(_) => self.resolve_timeout(&reservation.task)?,
+            let timed = tokio::time::timeout(self.cfg.admission_wait_timeout, async {
+                rx.wait_for(Option::is_some).await.map(|value| *value)
+            })
+            .await;
+            match timed {
+                Ok(Ok(Some(Ok(())))) => {}
+                Ok(Ok(Some(Err(err)))) => return Err(err),
+                Ok(Ok(None)) | Ok(Err(_)) => return Err(AdmissionError::TaskFinished),
+                Err(_) => match *rx.borrow() {
+                    Some(Ok(())) => {}
+                    Some(Err(err)) => return Err(err),
+                    None => self.resolve_timeout(&reservation.task)?,
+                },
             }
             // The channel may have closed after the queue was drained but
             // before this future received its notification.
@@ -288,7 +502,7 @@ impl WorkerAdmissionController {
         Ok(reservation)
     }
 
-    // drain_waiters activates under the lock and sends notifications later.
+    // drain_waiters schedules under the lock and sends notifications later.
     // Resolve the deadline against the slot, even when the wakeup is in flight.
     fn resolve_timeout(&self, task: &AdmittedTask) -> Result<(), AdmissionError> {
         let mut state = self.state.lock().unwrap();
@@ -300,8 +514,10 @@ impl WorkerAdmissionController {
         }
         match slot.state {
             TaskState::Active => Ok(()),
+            TaskState::Rejected(err) => Err(err),
             TaskState::Finished | TaskState::Sampling => Err(AdmissionError::TaskFinished),
             TaskState::Waiting(_) => {
+                // Drop rolls back only this request's registered streams.
                 state.rejected_total += 1;
                 Err(AdmissionError::Timeout)
             }
@@ -309,33 +525,52 @@ impl WorkerAdmissionController {
     }
 
     fn drain_waiters(&self) {
-        for tx in self.activate_waiters() {
-            tx.send_replace(());
-        }
+        let ready = {
+            let mut state = self.state.lock().unwrap();
+            self.schedule_waiting(&mut state)
+        };
+        Self::send_ready(ready);
     }
 
     // Return the senders so wakeups always happen outside the state lock.
-    fn activate_waiters(&self) -> Vec<watch::Sender<()>> {
+    fn schedule_waiting(&self, state: &mut AdmissionState) -> WaitingReady {
         let mut ready = Vec::new();
-        {
-            let mut state = self.state.lock().unwrap();
-            for _ in 0..state.waiters.len() {
-                let key = state.waiters.pop_front().expect("queued task");
-                if !self.can_admit(&state, key) {
-                    state.waiters.push_back(key);
-                    continue;
-                }
+        while let Some(priority) = state.waiting_queries.keys().next().copied() {
+            while let Some(key) = state.waiting_queries[&priority].front().copied() {
+                let result = match self.decide_admission(state, priority) {
+                    AdmissionDecision::Admit => Ok(()),
+                    AdmissionDecision::Wait => return ready,
+                    AdmissionDecision::Reject(err) => Err(err),
+                };
+                state
+                    .waiting_queries
+                    .get_mut(&priority)
+                    .unwrap()
+                    .pop_front();
+                state.queued_task_count -= 1;
                 let slot = state
                     .task_slots
                     .get_mut(&key)
                     .expect("queued task has a slot");
-                let TaskState::Waiting(tx) = std::mem::replace(&mut slot.state, TaskState::Active)
-                else {
+                let next = match result {
+                    Ok(()) => TaskState::Active,
+                    Err(err) => {
+                        slot.streams = 0;
+                        TaskState::Rejected(err)
+                    }
+                };
+                let TaskState::Waiting(tx) = std::mem::replace(&mut slot.state, next) else {
                     unreachable!("only waiting tasks are queued");
                 };
-                Self::activate_task(&mut state, key);
-                ready.push(tx);
+                if result.is_ok() {
+                    Self::activate_task(state, key, priority);
+                } else {
+                    state.rejected_total += 1;
+                }
+                ready.push((tx, result));
             }
+            state.waiting_queries.remove(&priority);
+            Self::cleanup_query_priority(state, priority.query_id);
         }
         ready
     }
@@ -345,55 +580,63 @@ impl WorkerAdmissionController {
     fn release_streams(&self, task: &AdmittedTask, count: usize) {
         let key = task.key;
         let mut state = self.state.lock().unwrap();
-        let Some(slot) = state.task_slots.get_mut(&key) else {
-            return;
+        let mut remove_slot = false;
+        let release_action = {
+            let Some(slot) = state.task_slots.get_mut(&key) else {
+                return;
+            };
+            if !slot.belongs_to(&task.tracker)
+                || matches!(slot.state, TaskState::Finished | TaskState::Rejected(_))
+            {
+                return;
+            }
+            let Some(remaining) = slot.streams.checked_sub(count) else {
+                // This also runs in Drop. Preserve the slot and avoid a second
+                // panic or returning capacity for a mismatched release.
+                eprintln!(
+                    "worker admission: invalid release for {key:?}, registered={}, released={count}",
+                    slot.streams
+                );
+                return;
+            };
+            slot.streams = remaining;
+            if slot.streams != 0 {
+                return;
+            }
+            if matches!(slot.state, TaskState::Waiting(_)) {
+                ReleaseAction::Waiting
+            } else {
+                remove_slot = task.tracker.is_closed()
+                    || matches!(
+                        task.tracker.outcome(task.partition_count),
+                        TaskOutcome::Incomplete
+                    );
+                if !remove_slot {
+                    slot.state = TaskState::Finished;
+                }
+                ReleaseAction::Active
+            }
         };
-        if !slot.belongs_to(&task.tracker) || matches!(slot.state, TaskState::Finished) {
-            return;
-        }
-        let Some(remaining) = slot.streams.checked_sub(count) else {
-            // This also runs in Drop. Preserve the slot and avoid a second
-            // panic or returning capacity for a mismatched release.
-            eprintln!(
-                "worker admission: invalid release for {key:?}, registered={}, released={count}",
-                slot.streams
-            );
-            return;
-        };
-        slot.streams = remaining;
-        if slot.streams != 0 {
-            return;
-        }
-        if matches!(slot.state, TaskState::Waiting(_)) {
-            state.waiters.retain(|queued| *queued != key);
-            state.task_slots.remove(&key);
-            return;
-        }
-        if task.tracker.is_closed()
-            || matches!(
-                task.tracker.outcome(task.partition_count),
-                TaskOutcome::Incomplete
-            )
-        {
+        if remove_slot {
             // An idle, incomplete task can accept a later partition range.
             state.task_slots.remove(&key);
-        } else {
-            slot.state = TaskState::Finished;
         }
-        Self::deactivate_task(&mut state, key);
-        drop(state);
-        self.drain_waiters();
-    }
-
-    fn deactivate_task(state: &mut AdmissionState, key: TaskKey) {
-        state.worker_active -= 1;
-        let active = state
-            .per_query_active
-            .get_mut(&key.query_id)
-            .expect("active query");
-        *active -= 1;
-        if *active == 0 {
-            state.per_query_active.remove(&key.query_id);
+        match release_action {
+            ReleaseAction::Waiting => {
+                if let Some(priority) = Self::priority_for_key(&state, key) {
+                    Self::remove_waiter(&mut state, key, priority);
+                }
+                state.task_slots.remove(&key);
+                let ready = self.schedule_waiting(&mut state);
+                drop(state);
+                Self::send_ready(ready);
+            }
+            ReleaseAction::Active => {
+                Self::deactivate_task(&mut state, key);
+                let ready = self.schedule_waiting(&mut state);
+                drop(state);
+                Self::send_ready(ready);
+            }
         }
     }
 
@@ -408,19 +651,27 @@ impl WorkerAdmissionController {
         if !slot.belongs_to(tracker) {
             return;
         }
-        let sampling = matches!(slot.state, TaskState::Sampling);
-        match slot.state {
+        let action = match &slot.state {
             TaskState::Active => return, // outstanding guards own the final release
-            TaskState::Sampling => Self::deactivate_task(&mut state, key),
-            TaskState::Waiting(_) => state.waiters.retain(|queued| *queued != key),
-            TaskState::Finished => {}
+            TaskState::Sampling => RemoveAction::Sampling,
+            TaskState::Waiting(_) => RemoveAction::Waiting,
+            TaskState::Finished | TaskState::Rejected(_) => RemoveAction::Finished,
+        };
+        match action {
+            RemoveAction::Sampling => Self::deactivate_task(&mut state, key),
+            RemoveAction::Waiting => {
+                if let Some(priority) = Self::priority_for_key(&state, key) {
+                    Self::remove_waiter(&mut state, key, priority);
+                }
+            }
+            RemoveAction::Finished => {}
         }
         let removed = state.task_slots.remove(&key);
+        Self::cleanup_query_priority(&mut state, key.query_id);
+        let ready = self.schedule_waiting(&mut state);
         drop(state);
         drop(removed);
-        if sampling {
-            self.drain_waiters();
-        }
+        Self::send_ready(ready);
     }
 
     pub(super) fn watch_task(
@@ -434,6 +685,17 @@ impl WorkerAdmissionController {
             tracker: Arc::clone(tracker),
         }
     }
+}
+
+enum ReleaseAction {
+    Waiting,
+    Active,
+}
+
+enum RemoveAction {
+    Sampling,
+    Waiting,
+    Finished,
 }
 
 /// Also covers coordinator-channel setup errors and cancellation of the reader.
@@ -504,11 +766,6 @@ mod tests {
         }
     }
 
-    fn controller(cfg: WorkerAdmissionConfig) -> Arc<WorkerAdmissionController> {
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(100));
-        WorkerAdmissionController::new(monitor(pool), cfg)
-    }
-
     fn monitor(pool: Arc<dyn MemoryPool>) -> Arc<MemoryStatusMonitor> {
         MemoryStatusMonitor::new(
             pool,
@@ -521,206 +778,201 @@ mod tests {
         )
     }
 
+    fn controller_with_monitor(
+        monitor: Option<Arc<MemoryStatusMonitor>>,
+        soft: usize,
+        hard: usize,
+    ) -> Arc<WorkerAdmissionController> {
+        WorkerAdmissionController::new(
+            monitor,
+            WorkerAdmissionConfig {
+                soft_max_active_tasks: soft,
+                hard_max_active_tasks: hard,
+                ..Default::default()
+            },
+        )
+    }
+
+    fn controller(soft: usize, hard: usize) -> Arc<WorkerAdmissionController> {
+        controller_with_monitor(None, soft, hard)
+    }
+
     #[test]
     fn construction_does_not_require_a_tokio_runtime() {
-        let ctl = controller(Default::default());
+        let ctl = controller(0, 0);
         assert!(!ctl.watcher.is_completed());
         assert_eq!(ctl.stats(), AdmissionStats::default());
     }
 
+    #[test]
+    fn hard_limit_must_not_be_below_soft_limit() {
+        let invalid = WorkerAdmissionConfig {
+            soft_max_active_tasks: 4,
+            hard_max_active_tasks: 3,
+            ..Default::default()
+        };
+        assert!(WorkerAdmissionController::try_new(None, invalid).is_err());
+
+        let equal = WorkerAdmissionConfig {
+            soft_max_active_tasks: 2,
+            hard_max_active_tasks: 2,
+            ..Default::default()
+        };
+        assert!(WorkerAdmissionController::try_new(None, equal).is_ok());
+    }
+
     #[tokio::test]
-    async fn deadline_observes_activation_before_notification() {
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(100));
-        let memory = MemoryConsumer::new("test").register(&pool);
-        memory.try_grow(85).unwrap();
+    async fn hard_limit_rejects_only_the_oldest_and_preserves_younger_waiters() {
+        let ctl = controller(1, 2);
+        let first = ctl
+            .acquire(key(1, 0), 1, Default::default(), 1, 1)
+            .await
+            .unwrap();
+        let mut q2 = Box::pin(ctl.acquire(key(2, 0), 2, Default::default(), 1, 1));
+        assert!(q2.as_mut().now_or_never().is_none());
+
+        let second = ctl
+            .acquire(key(1, 1), 1, Default::default(), 1, 1)
+            .await
+            .unwrap();
+        assert!(matches!(
+            ctl.acquire(key(1, 2), 1, Default::default(), 1, 1).await,
+            Err(AdmissionError::Overloaded)
+        ));
+        let mut q3 = Box::pin(ctl.acquire(key(3, 0), 3, Default::default(), 1, 1));
+        assert!(q3.as_mut().now_or_never().is_none());
+        // A memory sample can trigger a rescan while all slots are occupied.
+        ctl.drain_waiters();
+        assert_eq!(ctl.stats().queued_tasks, 2);
+        assert_eq!(ctl.stats().rejected_total, 1);
+
+        drop(first);
+        assert!(q2.as_mut().now_or_never().is_none());
+        drop(second);
+        let q2 = q2.now_or_never().unwrap().unwrap();
+        assert!(q3.as_mut().now_or_never().is_none());
+        drop(q2);
+        drop(q3.now_or_never().unwrap().unwrap());
+        assert_eq!(ctl.stats().active_tasks, 0);
+    }
+
+    #[tokio::test]
+    async fn older_query_arriving_late_bypasses_soft_even_with_a_waiter() {
+        let ctl = controller(1, 2);
+        let active = ctl
+            .acquire(key(1, 0), 2, Default::default(), 1, 1)
+            .await
+            .unwrap();
+        let mut younger = Box::pin(ctl.acquire(key(2, 0), 3, Default::default(), 1, 1));
+        assert!(younger.as_mut().now_or_never().is_none());
+        // The largest UUID arrives last but has the oldest coordinator sequence.
+        let oldest = ctl
+            .acquire(key(3, 0), 1, Default::default(), 1, 1)
+            .now_or_never()
+            .expect("oldest query must not queue")
+            .unwrap();
+        assert_eq!(ctl.stats().active_tasks, 2);
+        drop(oldest);
+        assert!(younger.as_mut().now_or_never().is_none());
+        drop(active);
+        drop(younger.now_or_never().unwrap().unwrap());
+        assert_eq!(ctl.stats().active_tasks, 0);
+        assert_eq!(ctl.stats().queued_tasks, 0);
+    }
+
+    #[tokio::test]
+    async fn waiting_queue_prefers_older_query_over_arrival_order() {
+        let ctl = controller(1, 4);
+        let active = ctl
+            .acquire(key(1, 0), 1, Default::default(), 1, 1)
+            .await
+            .unwrap();
+        // The younger query arrives first and also sorts first by UUID.
+        let mut q3 = Box::pin(ctl.acquire(key(2, 0), 3, Default::default(), 1, 1));
+        assert!(q3.as_mut().now_or_never().is_none());
+        let mut q2_first = Box::pin(ctl.acquire(key(3, 0), 2, Default::default(), 1, 1));
+        let mut q2_second = Box::pin(ctl.acquire(key(3, 1), 2, Default::default(), 1, 1));
+        assert!(q2_first.as_mut().now_or_never().is_none());
+        assert!(q2_second.as_mut().now_or_never().is_none());
+        assert_eq!(ctl.stats().queued_tasks, 3);
+
+        drop(active);
+        let first = q2_first.now_or_never().unwrap().unwrap();
+        let second = q2_second.now_or_never().unwrap().unwrap();
+        assert!(q3.as_mut().now_or_never().is_none());
+        assert_eq!(ctl.stats().active_tasks, 2);
+        drop(first);
+        drop(second);
+        let third = q3.now_or_never().unwrap().unwrap();
+        assert_eq!(ctl.stats().active_tasks, 1);
+        drop(third);
+        let stats = ctl.stats();
+        assert_eq!(stats.active_tasks, 0);
+        assert_eq!(stats.queued_tasks, 0);
+        assert_eq!(stats.rejected_total, 0);
+        assert_eq!(stats.peak_active_tasks, 2);
+    }
+
+    #[tokio::test]
+    async fn rejected_waiter_cannot_roll_back_a_replacement_slot() {
+        let ctl = controller(1, 2);
+        let active = ctl
+            .acquire(key(1, 0), 1, Default::default(), 1, 1)
+            .await
+            .unwrap();
+        let mut first = Box::pin(ctl.acquire(key(2, 0), 2, Default::default(), 1, 1));
+        let mut second = Box::pin(ctl.acquire(key(2, 1), 2, Default::default(), 1, 1));
+        let task = key(2, 2);
+        let tracker = Arc::new(TaskOutcomeTracker::default());
+        let mut rejected = Box::pin(ctl.acquire(task, 2, tracker.clone(), 1, 1));
+        assert!(first.as_mut().now_or_never().is_none());
+        assert!(second.as_mut().now_or_never().is_none());
+        assert!(rejected.as_mut().now_or_never().is_none());
+
+        // Query 2 becomes oldest. Its first two tasks fill the hard limit.
+        drop(active);
+        let first = first.now_or_never().unwrap().unwrap();
+        let second = second.now_or_never().unwrap().unwrap();
+        drop(first);
+        // Capacity returned before the rejected request received its error.
+        assert!(matches!(
+            ctl.acquire(task, 2, tracker.clone(), 1, 1).await,
+            Err(AdmissionError::Overloaded)
+        ));
+        ctl.remove_task(task, &tracker);
+        let replacement = ctl
+            .acquire(task, 2, Default::default(), 1, 1)
+            .await
+            .unwrap();
+        assert!(matches!(rejected.await, Err(AdmissionError::Overloaded)));
+        assert_eq!(ctl.stats().active_tasks, 2);
+        drop(replacement);
+        drop(second);
+        assert_eq!(ctl.stats().active_tasks, 0);
+    }
+
+    #[tokio::test]
+    async fn timeout_and_dropped_future_clean_waiting_queue() {
         let ctl = WorkerAdmissionController::new(
-            monitor(pool),
+            None,
             WorkerAdmissionConfig {
+                soft_max_active_tasks: 1,
+                hard_max_active_tasks: 2,
                 admission_wait_timeout: Duration::from_millis(5),
                 ..Default::default()
             },
         );
-        let mut waiting = Box::pin(ctl.acquire(key(2, 0), Default::default(), 1, 1));
-        assert!(waiting.as_mut().now_or_never().is_none());
-        memory.shrink(85);
-        // Hold the notification until the timeout actually fires.
-        let delayed = ctl.activate_waiters();
-        assert_eq!(delayed.len(), 1);
-        let admitted = waiting.await.unwrap();
-        drop(delayed);
-        assert_eq!(ctl.stats().active_tasks, 1);
-        assert_eq!(ctl.stats().rejected_total, 0);
-        ctl.remove_task(key(2, 0), &admitted.task.tracker);
-        assert_eq!(
-            ctl.resolve_timeout(&admitted.task),
-            Err(AdmissionError::TaskFinished)
-        );
-        drop(admitted);
-        assert_eq!(ctl.stats(), AdmissionStats::default());
-    }
-
-    #[tokio::test]
-    async fn oversized_release_preserves_the_registered_streams() {
-        let ctl = controller(Default::default());
-        let request = ctl
-            .acquire(key(1, 0), Default::default(), 1, 1)
-            .await
-            .unwrap();
-        ctl.release_streams(&request.task, 2);
-        assert_eq!(ctl.stats().active_tasks, 1);
-        drop(request);
-        assert_eq!(ctl.stats(), AdmissionStats::default());
-    }
-
-    #[tokio::test]
-    async fn one_slot_per_key_and_cancellation_only_rolls_back_its_own_streams() {
-        let ctl = controller(WorkerAdmissionConfig {
-            max_active_tasks: 1,
-            queue_size: 3,
-            ..Default::default()
-        });
         let first = ctl
-            .acquire(key(1, 0), Default::default(), 1, 1)
+            .acquire(key(1, 0), 1, Default::default(), 1, 1)
             .await
             .unwrap();
         let tracker = Arc::new(TaskOutcomeTracker::default());
-        let mut b = Box::pin(ctl.acquire(key(2, 0), tracker.clone(), 8, 4));
-        let mut c = Box::pin(ctl.acquire(key(2, 0), tracker.clone(), 8, 4));
-        let mut d = Box::pin(ctl.acquire(key(3, 0), Default::default(), 1, 1));
-        let mut e = Box::pin(ctl.acquire(key(4, 0), Default::default(), 1, 1));
-        assert!(b.as_mut().now_or_never().is_none());
-        assert!(c.as_mut().now_or_never().is_none());
-        assert!(d.as_mut().now_or_never().is_none());
-        assert!(e.as_mut().now_or_never().is_none());
-        assert_eq!(ctl.stats().queued_tasks, 3);
-        assert!(matches!(
-            ctl.acquire(key(5, 0), Default::default(), 1, 1).await,
-            Err(AdmissionError::QueueFull)
-        ));
-        drop(first);
-        // Both requests are registered before either future polls the wakeup.
-        drop(b);
-        let mut reservation = c.await.unwrap();
-        let guard = reservation.take_stream().unwrap();
-        drop(reservation);
-        assert_eq!(ctl.stats().active_tasks, 1);
-        assert_eq!(ctl.stats().queued_tasks, 2);
-        let other = ctl.acquire(key(2, 0), tracker, 8, 4).await.unwrap();
-        drop(guard);
-        assert_eq!(ctl.stats().active_tasks, 1);
-        drop(d);
-        assert_eq!(ctl.stats().queued_tasks, 1);
-        drop(e);
-        assert_eq!(ctl.stats().queued_tasks, 0);
-        drop(other);
-        assert_eq!(ctl.stats().active_tasks, 0);
-        assert_eq!(ctl.stats().queued_tasks, 0);
-        assert_eq!(ctl.stats().rejected_total, 1);
-    }
-
-    #[tokio::test]
-    async fn waiter_queue_is_fifo_and_cancelled_waiter_frees_a_queue_slot() {
-        let ctl = controller(WorkerAdmissionConfig {
-            max_active_tasks: 1,
-            queue_size: 3,
-            ..Default::default()
-        });
-        let first = ctl
-            .acquire(key(1, 0), Default::default(), 1, 1)
-            .await
-            .unwrap();
-        let mut k2 = Box::pin(ctl.acquire(key(2, 0), Default::default(), 1, 1));
-        let mut k3 = Box::pin(ctl.acquire(key(3, 0), Default::default(), 1, 1));
-        let mut k4 = Box::pin(ctl.acquire(key(4, 0), Default::default(), 1, 1));
-        assert!(k2.as_mut().now_or_never().is_none());
-        assert!(k3.as_mut().now_or_never().is_none());
-        assert!(k4.as_mut().now_or_never().is_none());
-        assert_eq!(ctl.stats().queued_tasks, 3);
-        assert!(matches!(
-            ctl.acquire(key(5, 0), Default::default(), 1, 1).await,
-            Err(AdmissionError::QueueFull)
-        ));
-        assert_eq!(ctl.stats().queued_tasks, 3);
-        assert_eq!(ctl.stats().rejected_total, 1);
-
-        drop(k3);
-        assert_eq!(ctl.stats().queued_tasks, 2);
-        let mut k6 = Box::pin(ctl.acquire(key(6, 0), Default::default(), 1, 1));
-        assert!(k6.as_mut().now_or_never().is_none());
-        assert_eq!(ctl.stats().queued_tasks, 3);
-
-        drop(first);
-        let r2 = k2.now_or_never().unwrap().unwrap();
-        assert!(k4.as_mut().now_or_never().is_none());
-        assert!(k6.as_mut().now_or_never().is_none());
-        assert_eq!(ctl.stats().active_tasks, 1);
-        assert_eq!(ctl.stats().queued_tasks, 2);
-
-        drop(r2);
-        let r4 = k4.now_or_never().unwrap().unwrap();
-        assert!(k6.as_mut().now_or_never().is_none());
-        assert_eq!(ctl.stats().active_tasks, 1);
-        assert_eq!(ctl.stats().queued_tasks, 1);
-
-        drop(r4);
-        let r6 = k6.now_or_never().unwrap().unwrap();
-        assert_eq!(ctl.stats().active_tasks, 1);
-        assert_eq!(ctl.stats().queued_tasks, 0);
-        drop(r6);
-        assert_eq!(ctl.stats().active_tasks, 0);
-        assert_eq!(ctl.stats().queued_tasks, 0);
-        assert_eq!(ctl.stats().rejected_total, 1);
-    }
-
-    #[tokio::test]
-    async fn query_limit_does_not_block_another_query_in_the_queue() {
-        let ctl = WorkerAdmissionController::new(
-            None,
-            WorkerAdmissionConfig {
-                max_active_tasks: 2,
-                max_active_tasks_per_query: 1,
-                ..Default::default()
-            },
-        );
-        let a = ctl
-            .acquire(key(1, 0), Default::default(), 1, 1)
-            .await
-            .unwrap();
-        let b = ctl
-            .acquire(key(2, 0), Default::default(), 1, 1)
-            .await
-            .unwrap();
-        let mut same = Box::pin(ctl.acquire(key(1, 1), Default::default(), 1, 1));
-        let mut other = Box::pin(ctl.acquire(key(3, 0), Default::default(), 1, 1));
-        assert!(same.as_mut().now_or_never().is_none());
-        assert!(other.as_mut().now_or_never().is_none());
-        drop(b);
-        let third = other.now_or_never().unwrap().unwrap();
-        assert!(same.as_mut().now_or_never().is_none());
-        drop(a);
-        drop(same.now_or_never().unwrap().unwrap());
-        drop(third);
-        assert_eq!(ctl.stats(), AdmissionStats::default());
-    }
-
-    #[tokio::test]
-    async fn timeout_and_dropped_future_remove_the_last_waiter() {
-        let ctl = controller(WorkerAdmissionConfig {
-            max_active_tasks: 1,
-            admission_wait_timeout: Duration::from_millis(5),
-            ..Default::default()
-        });
-        let first = ctl
-            .acquire(key(1, 0), Default::default(), 1, 1)
-            .await
-            .unwrap();
-        let tracker = Arc::new(TaskOutcomeTracker::default());
-        let mut waiting = Box::pin(ctl.acquire(key(2, 0), tracker.clone(), 2, 1));
+        let mut waiting = Box::pin(ctl.acquire(key(2, 0), 2, tracker.clone(), 2, 1));
         assert!(waiting.as_mut().now_or_never().is_none());
-        assert!(matches!(
-            ctl.acquire(key(2, 0), tracker, 2, 1).await,
-            Err(AdmissionError::Timeout)
-        ));
+        match ctl.acquire(key(2, 0), 2, tracker, 2, 1).await {
+            Ok(_) => panic!("waiting task must time out"),
+            Err(err) => assert_eq!(err, AdmissionError::Timeout),
+        }
         assert_eq!(ctl.stats().queued_tasks, 1);
         drop(waiting);
         assert_eq!(ctl.stats().queued_tasks, 0);
@@ -730,87 +982,40 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn channel_close_wakes_waiters_and_defers_active_release() {
-        let ctl = controller(WorkerAdmissionConfig {
-            max_active_tasks: 1,
-            ..Default::default()
-        });
+    async fn queued_task_can_be_shared_by_another_request() {
+        let ctl = controller(1, 2);
+        let first = ctl
+            .acquire(key(1, 0), 1, Default::default(), 1, 1)
+            .await
+            .unwrap();
         let tracker = Arc::new(TaskOutcomeTracker::default());
-        let first = ctl.acquire(key(1, 0), tracker.clone(), 2, 1).await.unwrap();
-        let queued = Arc::new(TaskOutcomeTracker::default());
-        let channel = ctl.watch_task(key(2, 0), &queued);
-        let mut waiting = Box::pin(ctl.acquire(key(2, 0), queued, 1, 1));
-        assert!(waiting.as_mut().now_or_never().is_none());
-        drop(channel);
-        assert!(matches!(waiting.await, Err(AdmissionError::TaskFinished)));
-        ctl.remove_task(key(1, 0), &tracker);
-        assert!(matches!(
-            ctl.acquire(key(1, 0), tracker, 2, 1).await,
-            Err(AdmissionError::TaskFinished)
-        ));
-        assert_eq!(ctl.stats().active_tasks, 1);
+        let mut a = Box::pin(ctl.acquire(key(2, 0), 2, tracker.clone(), 1, 1));
+        assert!(a.as_mut().now_or_never().is_none());
+        let mut b = Box::pin(ctl.acquire(key(2, 0), 2, tracker, 1, 1));
+        assert!(b.as_mut().now_or_never().is_none());
+        assert_eq!(ctl.stats().queued_tasks, 1);
         drop(first);
-        assert_eq!(ctl.stats(), AdmissionStats::default());
-    }
-
-    #[tokio::test]
-    async fn early_drop_is_idle_only_unique_eos_completes_the_task() {
-        let ctl = controller(Default::default());
-        let tracker = Arc::new(TaskOutcomeTracker::default());
-        let task = key(1, 0);
-        let mut request = ctl.acquire(task, tracker.clone(), 2, 1).await.unwrap();
-        let early = tracker.track(0, stream::pending(), request.take_stream());
-        assert!(request.take_stream().is_none());
-        drop(early);
-        assert_eq!(ctl.stats().active_tasks, 0);
-        assert!(matches!(tracker.outcome(2), TaskOutcome::Incomplete));
-        for partition in [1, 1, 0] {
-            let mut request = ctl.acquire(task, tracker.clone(), 2, 1).await.unwrap();
-            let mut output = tracker
-                .track(partition, stream::empty(), request.take_stream())
-                .boxed();
-            assert!(output.next().await.is_none());
-            assert_eq!(ctl.stats().active_tasks, 0);
-        }
-        assert!(matches!(tracker.outcome(2), TaskOutcome::Succeeded));
-        assert!(matches!(
-            ctl.acquire(task, tracker.clone(), 2, 1).await,
-            Err(AdmissionError::TaskFinished)
-        ));
-        ctl.remove_task(task, &tracker);
-        assert!(ctl.state.lock().unwrap().task_slots.is_empty());
-    }
-
-    #[tokio::test]
-    async fn stream_error_closes_task_but_other_streams_retain_the_slot() {
-        let ctl = controller(Default::default());
-        let tracker = Arc::new(TaskOutcomeTracker::default());
-        let task = key(1, 0);
-        let mut request = ctl.acquire(task, tracker.clone(), 3, 3).await.unwrap();
-        let failed = stream::iter([Err(DataFusionError::Execution("failed".into()))]);
-        let mut output = tracker.track(0, failed, request.take_stream()).boxed();
-        let second = request.take_stream().unwrap();
-        drop(request);
-        assert!(output.next().await.unwrap().is_err());
-        drop(output);
-        assert!(matches!(tracker.outcome(3), TaskOutcome::Failed(_)));
-        assert!(matches!(
-            ctl.acquire(task, tracker, 3, 1).await,
-            Err(AdmissionError::TaskFinished)
-        ));
+        let a = a.now_or_never().unwrap().unwrap();
+        let b = b.now_or_never().unwrap().unwrap();
         assert_eq!(ctl.stats().active_tasks, 1);
-        drop(second);
-        assert_eq!(ctl.stats().active_tasks, 0);
+        assert_eq!(ctl.stats().queued_tasks, 0);
+        drop(a);
+        drop(b);
+        let stats = ctl.stats();
+        assert_eq!(stats.active_tasks, 0);
+        assert_eq!(stats.queued_tasks, 0);
+        assert_eq!(stats.rejected_total, 0);
+        assert_eq!(stats.peak_active_tasks, 1);
     }
 
     #[tokio::test]
-    async fn live_pool_pressure_queues_until_a_new_normal_sample() {
+    async fn live_pool_pressure_waits_until_normal_sample() {
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(100));
         let memory = MemoryConsumer::new("test").register(&pool);
         let monitor = monitor(pool);
-        let ctl = WorkerAdmissionController::new(monitor.clone(), Default::default());
+        let ctl = controller_with_monitor(Some(monitor.clone()), 0, 0);
         memory.try_grow(85).unwrap();
-        let mut waiting = Box::pin(ctl.acquire(key(1, 0), Default::default(), 1, 1));
+        let mut waiting = Box::pin(ctl.acquire(key(1, 0), 1, Default::default(), 1, 1));
         assert!(waiting.as_mut().now_or_never().is_none());
         assert_eq!(ctl.stats().queued_tasks, 1);
         memory.shrink(85);
@@ -821,73 +1026,74 @@ mod tests {
             .unwrap();
         assert_eq!(ctl.stats().active_tasks, 1);
         drop(request);
-        assert_eq!(ctl.stats(), AdmissionStats::default());
+        let stats = ctl.stats();
+        assert_eq!(stats.active_tasks, 0);
+        assert_eq!(stats.queued_tasks, 0);
+        assert_eq!(stats.rejected_total, 0);
+        assert_eq!(stats.peak_active_tasks, 1);
     }
 
     #[tokio::test]
-    async fn memory_pressure_blocks_full_queue_until_recovery_admits_all_waiters() {
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(100));
-        let memory = MemoryConsumer::new("test").register(&pool);
-        let monitor = monitor(pool);
-        let ctl = WorkerAdmissionController::new(
-            monitor.clone(),
-            WorkerAdmissionConfig {
-                max_active_tasks: 4,
-                queue_size: 3,
-                ..Default::default()
-            },
-        );
-        let first = ctl
-            .acquire(key(1, 0), Default::default(), 1, 1)
-            .await
-            .unwrap();
-        let second = ctl
-            .acquire(key(2, 0), Default::default(), 1, 1)
-            .await
-            .unwrap();
-        assert_eq!(ctl.stats().active_tasks, 2);
-
-        memory.try_grow(85).unwrap();
-        let mut k3 = Box::pin(ctl.acquire(key(3, 0), Default::default(), 1, 1));
-        let mut k4 = Box::pin(ctl.acquire(key(4, 0), Default::default(), 1, 1));
-        let mut k5 = Box::pin(ctl.acquire(key(5, 0), Default::default(), 1, 1));
-        assert!(k3.as_mut().now_or_never().is_none());
-        assert!(k4.as_mut().now_or_never().is_none());
-        assert!(k5.as_mut().now_or_never().is_none());
-        assert_eq!(ctl.stats().queued_tasks, 3);
-        assert!(matches!(
-            ctl.acquire(key(6, 0), Default::default(), 1, 1).await,
-            Err(AdmissionError::QueueFull)
-        ));
-        assert_eq!(ctl.stats().queued_tasks, 3);
-        assert_eq!(ctl.stats().rejected_total, 1);
-
-        drop(first);
+    async fn channel_close_releases_sampling_slot() {
+        let ctl = controller(1, 2);
+        let tracker = Arc::new(TaskOutcomeTracker::default());
+        assert!(ctl.try_acquire_sampling(key(1, 0), 1, &tracker));
         assert_eq!(ctl.stats().active_tasks, 1);
-        assert_eq!(ctl.stats().queued_tasks, 3);
-        assert!(k3.as_mut().now_or_never().is_none());
-        assert!(k4.as_mut().now_or_never().is_none());
-        assert!(k5.as_mut().now_or_never().is_none());
+        let channel = ctl.watch_task(key(1, 0), &tracker);
+        drop(channel);
+        let stats = ctl.stats();
+        assert_eq!(stats.active_tasks, 0);
+        assert_eq!(stats.queued_tasks, 0);
+        assert_eq!(stats.rejected_total, 0);
+        assert_eq!(stats.peak_active_tasks, 1);
+    }
 
-        memory.shrink(85);
-        monitor.start().unwrap();
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while ctl.stats().queued_tasks != 0 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        assert_eq!(ctl.stats().active_tasks, 4);
-        let r3 = k3.now_or_never().unwrap().unwrap();
-        let r4 = k4.now_or_never().unwrap().unwrap();
-        let r5 = k5.now_or_never().unwrap().unwrap();
-        drop(r3);
-        drop(r4);
-        drop(r5);
+    #[tokio::test]
+    async fn early_drop_releases_active_slot_and_errors_retain_until_guards_drop() {
+        let ctl = controller(0, 0);
+        let tracker = Arc::new(TaskOutcomeTracker::default());
+        let task = key(1, 0);
+        let mut request = ctl.acquire(task, 1, tracker.clone(), 2, 1).await.unwrap();
+        let early = tracker.track(0, stream::pending(), request.take_stream());
+        drop(early);
+        assert_eq!(ctl.stats().active_tasks, 0);
+        assert!(matches!(tracker.outcome(2), TaskOutcome::Incomplete));
+        for partition in [0, 1] {
+            let mut other = ctl.acquire(task, 1, tracker.clone(), 2, 1).await.unwrap();
+            let mut output = tracker
+                .track(partition, stream::empty(), other.take_stream())
+                .boxed();
+            assert!(output.next().await.is_none());
+            assert_eq!(ctl.stats().active_tasks, 0);
+        }
+        assert!(matches!(tracker.outcome(2), TaskOutcome::Succeeded));
+        assert!(matches!(
+            ctl.acquire(task, 1, tracker.clone(), 2, 1).await,
+            Err(AdmissionError::TaskFinished)
+        ));
+        ctl.remove_task(task, &tracker);
+        assert!(ctl.state.lock().unwrap().task_slots.is_empty());
+    }
+
+    #[tokio::test]
+    async fn stream_error_closes_task_and_other_stream_retains_slot() {
+        let ctl = controller(0, 0);
+        let tracker = Arc::new(TaskOutcomeTracker::default());
+        let task = key(1, 0);
+        let mut request = ctl.acquire(task, 1, tracker.clone(), 3, 3).await.unwrap();
+        let failed = stream::iter([Err(DataFusionError::Execution("failed".into()))]);
+        let mut output = tracker.track(0, failed, request.take_stream()).boxed();
+        let second = request.take_stream().unwrap();
+        drop(request);
+        assert!(output.next().await.unwrap().is_err());
+        drop(output);
+        assert!(matches!(tracker.outcome(3), TaskOutcome::Failed(_)));
+        assert!(matches!(
+            ctl.acquire(task, 1, tracker, 3, 1).await,
+            Err(AdmissionError::TaskFinished)
+        ));
+        assert_eq!(ctl.stats().active_tasks, 1);
         drop(second);
         assert_eq!(ctl.stats().active_tasks, 0);
-        assert_eq!(ctl.stats().queued_tasks, 0);
-        assert_eq!(ctl.stats().rejected_total, 1);
     }
 }

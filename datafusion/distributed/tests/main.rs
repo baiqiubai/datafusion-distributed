@@ -1,6 +1,7 @@
 //! All integration tests compile into this single test binary. Every file in `tests/` is a
 //! module here, so adding a new test file requires adding a `mod` line below.
 
+mod admission;
 mod chaos;
 mod clickbench_correctness_test;
 mod clickbench_plans_test;

@@ -1,4 +1,7 @@
-use crate::{DistributedExt, SessionStateBuilderExt, Worker, WorkerResolver, WorkerSessionBuilder};
+use crate::{
+    DistributedExt, SessionStateBuilderExt, Worker, WorkerAdmissionConfig,
+    WorkerAdmissionController, WorkerResolver, WorkerSessionBuilder,
+};
 use async_trait::async_trait;
 use datafusion::common::DataFusionError;
 use datafusion::common::runtime::JoinSet;
@@ -29,6 +32,38 @@ where
     B: WorkerSessionBuilder + Send + Sync + 'static,
     B: Clone,
 {
+    start_localhost_context_with_worker_builder(num_workers, session_builder, |worker| worker).await
+}
+
+/// Create localhost workers with an independent admission controller on each worker.
+pub async fn start_localhost_context_with_admission<B>(
+    num_workers: usize,
+    session_builder: B,
+    admission_config: WorkerAdmissionConfig,
+) -> (SessionContext, JoinSet<()>, Vec<Worker>)
+where
+    B: WorkerSessionBuilder + Send + Sync + 'static,
+    B: Clone,
+{
+    start_localhost_context_with_worker_builder(num_workers, session_builder, move |worker| {
+        worker.with_admission_controller(WorkerAdmissionController::new(
+            None,
+            admission_config.clone(),
+        ))
+    })
+    .await
+}
+
+async fn start_localhost_context_with_worker_builder<B, F>(
+    num_workers: usize,
+    session_builder: B,
+    configure_worker: F,
+) -> (SessionContext, JoinSet<()>, Vec<Worker>)
+where
+    B: WorkerSessionBuilder + Send + Sync + 'static,
+    B: Clone,
+    F: Fn(Worker) -> Worker + Clone + Send + 'static,
+{
     let listeners = futures::future::try_join_all(
         (0..num_workers)
             .map(|_| TcpListener::bind("127.0.0.1:0"))
@@ -51,7 +86,8 @@ where
     let mut workers = vec![];
     for listener in listeners {
         let session_builder = session_builder.clone();
-        let worker = Worker::from_session_builder(session_builder);
+        let configure_worker = configure_worker.clone();
+        let worker = configure_worker(Worker::from_session_builder(session_builder));
         workers.push(worker.clone());
 
         let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);

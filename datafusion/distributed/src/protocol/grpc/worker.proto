@@ -178,6 +178,8 @@ message SetPlanRequest {
   uint64 query_start_time_ns = 6;
   // Producer IDs whose updates must be reported to the coordinator for remote consumers.
   repeated uint64 dynamic_filter_remote_producer_ids = 8;
+  // Coordinator-assigned query order; smaller values are older queries.
+  uint64 query_seq = 9;
 }
 
 message WorkUnitBatch {
