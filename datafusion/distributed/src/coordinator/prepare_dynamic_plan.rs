@@ -26,6 +26,47 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
+fn task_count_for_cpu_cost(
+    existing: TaskCountAnnotation,
+    cpu_cost: Option<usize>,
+    producer_tasks: Option<usize>,
+    bytes_per_partition: usize,
+    output_partitions: usize,
+    max_tasks: usize,
+) -> Result<TaskCountAnnotation> {
+    match cpu_cost {
+        Some(cpu_cost) => {
+            let compute_based_task_count = cpu_cost as f64
+                / bytes_per_partition.max(1) as f64
+                / output_partitions.max(1) as f64;
+            let compute_based_task_count = compute_based_task_count.min(max_tasks as f64);
+            existing.merge(TaskCountAnnotation::soft(compute_based_task_count))
+        }
+        None => match producer_tasks {
+            Some(producer_tasks) => {
+                let fallback = producer_tasks.min(max_tasks) as f64;
+                existing.merge(TaskCountAnnotation::soft(fallback))
+            }
+            None => Ok(existing),
+        },
+    }
+}
+
+/// Returns the largest task count of a remote producer stage underneath this plan.
+/// Used when runtime sampling was deferred/unknown and therefore the cost model
+/// cannot infer a task count from statistics.
+fn producer_task_count(plan: &Arc<dyn ExecutionPlan>) -> Option<usize> {
+    let mut max_tasks = None;
+    let _ = plan.apply(|node| {
+        if let Some(boundary) = node.as_network_boundary() {
+            let tasks = boundary.input_stage().task_count();
+            max_tasks = Some(max_tasks.map_or(tasks, |current: usize| current.max(tasks)));
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    max_tasks
+}
+
 pub(super) async fn prepare_dynamic_plan(
     query_coordinator: &Arc<QueryCoordinator>,
     base_plan: &Arc<dyn ExecutionPlan>,
@@ -88,17 +129,18 @@ impl NetworkBoundaryBuilder for DynamicPlanBuilder<'_> {
             "network_cost",
             *cost.network.get_value().unwrap_or(&0),
         ));
-        let compute_based_task_count = *cost.cpu.get_value().unwrap_or(&0) as f64
-            / nb_ctx.d_cfg.dynamic_bytes_per_partition.max(1) as f64
-            / input_stage
+        let task_count = task_count_for_cpu_cost(
+            nb_ctx.task_count(&input_stage.plan)?,
+            cost.cpu.get_value().copied(),
+            producer_task_count(&input_stage.plan),
+            nb_ctx.d_cfg.dynamic_bytes_per_partition.max(1),
+            input_stage
                 .plan
                 .output_partitioning()
                 .partition_count()
-                .max(1) as f64;
-        let compute_based_task_count = compute_based_task_count.min(nb_ctx.max_tasks()? as f64);
-        let task_count = nb_ctx
-            .task_count(&input_stage.plan)?
-            .merge(TaskCountAnnotation::soft(compute_based_task_count))?;
+                .max(1),
+            nb_ctx.max_tasks()?,
+        )?;
 
         // Propagate the final task_count inferred based on runtime statistics and compute cost.
         // Here is where leaf nodes are scaled up by ScaleUpLeafNodeHandler, and the
@@ -289,4 +331,25 @@ pub(crate) async fn all_remote_stages_below_sampled(plan: &Arc<dyn ExecutionPlan
     });
     try_join_all(futures).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_cpu_cost_falls_back_to_producer_task_count() {
+        let existing = TaskCountAnnotation::soft(0.0);
+        let fallback = task_count_for_cpu_cost(existing, None, Some(4), 1, 1, 8).unwrap();
+        assert_eq!(fallback.as_usize(), 4);
+
+        let empty = task_count_for_cpu_cost(existing, Some(0), Some(4), 1, 1, 8).unwrap();
+        assert_eq!(empty.as_usize(), 1);
+
+        let scaled = task_count_for_cpu_cost(existing, Some(100), Some(2), 10, 2, 8).unwrap();
+        assert_eq!(scaled.as_usize(), 5);
+
+        let no_producer = task_count_for_cpu_cost(existing, None, None, 1, 1, 8).unwrap();
+        assert_eq!(no_producer.as_usize(), 1);
+    }
 }

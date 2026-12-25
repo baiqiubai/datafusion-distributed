@@ -75,6 +75,17 @@ When using AQE, prefer reading the final plan after the query has executed and
 all metrics have been collected from remote workers. See
 [Collecting metrics from workers](../user-guide/05-metrics.md).
 
+### Worker admission and sampling
+
+When worker admission is enabled, dynamic-planning sampling is speculative and
+limited by the worker's soft admission budget. If sampling cannot acquire a
+slot, the sampler is deferred and its input runs only when a real `ExecuteTask`
+is admitted. Deferred or partial samples are treated as unknown runtime
+statistics rather than empty stages; the dynamic planner falls back to the
+producer stage's task count instead of collapsing the stage to one task. See
+[Task admission](../user-guide/03-worker.md#task-admission) for sizing limits,
+memory-monitor cooldown interactions, and `MemoryStatusMonitor::start()`.
+
 ### Distributed UNION operations
 
 AQE relies on runtime sampling to estimate the size of the different stages

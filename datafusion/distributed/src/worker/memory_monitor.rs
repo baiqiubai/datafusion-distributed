@@ -207,6 +207,17 @@ impl MemoryStatusMonitor {
         self.pod_limit_bytes
     }
 
+    /// Returns the worst-case duration from memory pressure clearing to the
+    /// monitor publishing `Normal` again.
+    ///
+    /// One sample may be needed to leave `Overloaded` and enter `Cooldown`,
+    /// and up to one more sample is needed to observe `Cooldown` expiry.
+    pub fn recovery_wait_bound(&self) -> Duration {
+        self.cfg
+            .cooldown
+            .saturating_add(self.sample_interval.saturating_mul(2))
+    }
+
     /// Returns the latest memory snapshot.
     pub fn latest(&self) -> Arc<MemorySnapshot> {
         let state = self.state.lock().expect("memory monitor state poisoned");

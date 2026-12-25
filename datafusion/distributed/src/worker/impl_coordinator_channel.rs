@@ -503,8 +503,11 @@ mod tests {
         let monitor = MemoryStatusMonitor::new(
             pool,
             100,
-            Duration::from_secs(1),
-            MemoryMonitorConfig::default(),
+            Duration::from_millis(10),
+            MemoryMonitorConfig {
+                cooldown: Duration::from_millis(10),
+                ..Default::default()
+            },
         );
         let controller = WorkerAdmissionController::new(monitor, admission_config(0, 1, 0));
         let worker = Worker::default().with_admission_controller(controller.clone());
@@ -699,8 +702,9 @@ mod tests {
         let monitor = MemoryStatusMonitor::new(
             pool,
             100,
-            Duration::from_secs(60),
+            Duration::from_millis(10),
             MemoryMonitorConfig {
+                cooldown: Duration::from_millis(10),
                 pod_memory_limit_bytes: Some(u64::MAX),
                 ..Default::default()
             },
@@ -751,8 +755,9 @@ mod tests {
         let monitor = MemoryStatusMonitor::new(
             pool,
             100,
-            Duration::from_secs(60),
+            Duration::from_millis(10),
             MemoryMonitorConfig {
+                cooldown: Duration::from_millis(10),
                 pod_memory_limit_bytes: Some(u64::MAX),
                 ..Default::default()
             },

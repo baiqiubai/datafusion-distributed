@@ -87,6 +87,57 @@ ends, the worker sends any final reports and releases its cached plan and sessio
 context. Partition streams and task contexts already returned to consumers keep
 their own references until their owners release them.
 
+## Task admission
+
+A worker can bound the number of concurrently active tasks with a
+`WorkerAdmissionController`:
+
+```rust
+let admission = WorkerAdmissionController::try_new(
+    Some(Arc::clone(&memory_monitor)),
+    WorkerAdmissionConfig {
+        soft_max_active_tasks: 32,
+        hard_max_active_tasks: 64,
+        ..Default::default()
+    },
+)?;
+
+let worker = Worker::default()
+    .with_memory_monitor(memory_monitor)
+    .with_admission_controller(admission);
+```
+
+The limits are absolute counts of active `TaskKey`s, not CPU cores:
+
+- `soft_max_active_tasks` (default 32) is the admission threshold for normal
+  queries. New or non-oldest queries wait when the worker is at or above it.
+- `hard_max_active_tasks` (default 64) is the absolute ceiling. The oldest query
+  may exceed soft up to hard; at hard it fails fast with `Overloaded` while
+  younger queries remain queued. `hard` must be greater than or equal to `soft`.
+  Set both to zero to disable task-count admission.
+- `queue_size` (default 256) bounds queued distinct task keys.
+- `admission_wait_timeout` (default 60 seconds) bounds how long a queued request
+  waits for admission.
+
+Size the limits from the worker's observed concurrent task count and pipeline
+shape, not from CPU count. The hard limit should cover the deepest same-query
+upstream/downstream dependency chain that can run on one worker, plus the soft
+headroom (`hard - soft` should be at least that dependency depth); otherwise
+younger queries occupying soft can leave the oldest query without enough room
+and it fails fast instead of hanging until timeout. `Worker::admission_stats()`
+reports `active_tasks`, `queued_tasks`, `peak_active_tasks`, and `rejected_total`
+for tuning.
+
+When a `MemoryStatusMonitor` is attached, admission also requires the monitor's
+state to be `Normal`. `WorkerAdmissionController::try_new` rejects an
+`admission_wait_timeout` that does not exceed the monitor's recovery bound
+(`cooldown + 2 * sample_interval`), because a queued request must be able to
+outlast the cooldown and sampling delay. Call `MemoryStatusMonitor::start()` so
+the monitor publishes recovery updates and wakes queued requests; without it,
+memory waiters cannot observe recovery. A task that has already started may be
+re-admitted without rechecking memory so it can drain buffered output, while new
+tasks continue to wait for memory recovery.
+
 ## Worker errors
 
 Worker failures are returned to the coordinator as `DataFusionError`s. To preserve

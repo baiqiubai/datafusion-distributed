@@ -60,15 +60,20 @@ pub(crate) fn plan_statistics(
         }
     }
 
-    // If bytes are absent, let's just infer them based on the schema and the
-    // number of rows.
+    // If bytes are absent, infer them from any known column byte sizes. Leave
+    // the total absent when every column is also unknown: converting unknown
+    // statistics into Inexact(0) would make them indistinguishable from a
+    // genuinely empty input.
     if matches!(stats.total_byte_size, Precision::Absent) {
-        let mut total_byte_size: usize = 0;
+        let mut known_total: Option<usize> = None;
         for col_stats in &stats.column_statistics {
-            total_byte_size =
-                total_byte_size.saturating_add(*col_stats.byte_size.get_value().unwrap_or(&0));
+            if let Some(bytes) = col_stats.byte_size.get_value() {
+                known_total = Some(known_total.unwrap_or(0).saturating_add(*bytes));
+            }
         }
-        stats.total_byte_size = Precision::Inexact(total_byte_size);
+        if let Some(total_byte_size) = known_total {
+            stats.total_byte_size = Precision::Inexact(total_byte_size);
+        }
     }
 
     Ok(Arc::new(stats))

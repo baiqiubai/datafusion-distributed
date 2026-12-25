@@ -10,6 +10,7 @@ mod tests {
     use datafusion::datasource::listing::{
         ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
     };
+    use datafusion::error::DataFusionError;
     use datafusion::logical_expr::async_udf::{AsyncScalarUDF, AsyncScalarUDFImpl};
     use datafusion::logical_expr::{
         ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
@@ -17,8 +18,8 @@ mod tests {
     use datafusion::physical_plan::collect;
     use datafusion_distributed::test_utils::localhost::start_localhost_context_with_admission;
     use datafusion_distributed::{
-        AdmissionStats, DefaultSessionBuilder, Worker, WorkerAdmissionConfig, WorkerQueryContext,
-        display_plan_ascii,
+        AdmissionStats, DefaultSessionBuilder, DistributedExt, Worker, WorkerAdmissionConfig,
+        WorkerQueryContext, display_plan_ascii,
     };
     use parquet::arrow::ArrowWriter;
     use std::error::Error;
@@ -267,6 +268,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dynamic_network_shuffle_oldest_query_bypasses_soft_across_workers()
+    -> Result<(), Box<dyn Error>> {
+        let (mut ctx, _guard, workers) = start_localhost_context_with_admission(
+            2,
+            DefaultSessionBuilder,
+            admission_config(1, 2),
+        )
+        .await;
+        ctx.set_distributed_dynamic_task_count(true)?;
+        ctx.set_distributed_dynamic_bytes_per_partition(1)?;
+        set_target_partitions(&ctx, 2);
+        let table_path = register_weather_table(&ctx).await?;
+
+        let plan = ctx.sql(QUERY).await?.create_physical_plan().await?;
+        let batches = tokio::time::timeout(Duration::from_secs(10), collect(plan, ctx.task_ctx()))
+            .await
+            .expect("dynamic oldest query did not pass soft limit within 10s")?;
+        assert_aggregation_result(&batches);
+
+        let stats = wait_for_idle(&workers).await;
+        assert!(stats.iter().all(|stats| stats.rejected_total == 0));
+        assert!(
+            stats.iter().all(|stats| stats.peak_active_tasks == 2),
+            "both workers should reach the soft-limit headroom in the dynamic plan: {stats:?}"
+        );
+        drop(ctx);
+        tokio::fs::remove_dir_all(table_path).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn network_shuffle_hard_limit_fails_fast_and_releases_slots() -> Result<(), Box<dyn Error>>
     {
         let (ctx, _guard, workers) = start_localhost_context_with_admission(
@@ -383,6 +415,53 @@ mod tests {
                 .iter()
                 .all(|stats| stats.rejected_total == 0 && stats.peak_active_tasks == 2),
             "both queries must complete through the soft headroom: {stats:?}"
+        );
+        drop(ctx);
+        tokio::fs::remove_dir_all(table_path).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_eight_two_stage_queries_complete_with_low_limits()
+    -> Result<(), Box<dyn Error>> {
+        let (ctx, _guard, workers) = start_localhost_context_with_admission(
+            3,
+            DefaultSessionBuilder,
+            admission_config(2, 4),
+        )
+        .await;
+        set_target_partitions(&ctx, 3);
+        let table_path = register_weather_table(&ctx).await?;
+
+        let mut queries = Vec::new();
+        for _ in 0..8 {
+            let ctx = ctx.clone();
+            queries.push(SpawnedTask::spawn(async move {
+                let plan = ctx.sql(QUERY).await?.create_physical_plan().await?;
+                collect(plan, ctx.task_ctx()).await
+            }));
+        }
+        let results = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut results = Vec::with_capacity(queries.len());
+            for query in queries {
+                results.push(query.await.expect("query task panicked")?);
+            }
+            Ok::<_, DataFusionError>(results)
+        })
+        .await
+        .expect("concurrent queries did not complete within 10s")?;
+
+        for batches in results {
+            assert_aggregation_result(&batches);
+        }
+        let stats = wait_for_idle(&workers).await;
+        assert!(
+            stats.iter().all(|stats| stats.rejected_total == 0),
+            "no query should time out or be rejected: {stats:?}"
+        );
+        assert!(
+            stats.iter().all(|stats| stats.peak_active_tasks >= 2),
+            "low soft/hard limits should have been exercised: {stats:?}"
         );
         drop(ctx);
         tokio::fs::remove_dir_all(table_path).await?;
