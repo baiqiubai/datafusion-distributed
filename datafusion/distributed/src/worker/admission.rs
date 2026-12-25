@@ -3,7 +3,7 @@ use crate::{MemoryStatusMonitor, TaskKey, TaskOutcome};
 use datafusion::common::{DataFusionError, HashMap, config_err};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
-use std::sync::{Arc, Mutex, Once, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use tokio::sync::watch;
 use uuid::Uuid;
@@ -189,9 +189,6 @@ struct TaskSlot {
     // A replacement SetPlan can reuse the same key. Old channel teardown
     // must never close a newer plan or subtract from its reservations.
     owner: Weak<TaskOutcomeTracker>,
-    // A task that already started may still hold buffered output that can
-    // only be drained by serving another partition range of the same task.
-    skip_memory_check: bool,
     // Includes requests waiting to be polled and streams still being built.
     streams: usize,
     state: TaskState,
@@ -205,7 +202,6 @@ impl TaskSlot {
 
 pub struct WorkerAdmissionController {
     monitor: Option<Arc<MemoryStatusMonitor>>,
-    watcher: Once,
     cfg: WorkerAdmissionConfig,
     state: Mutex<AdmissionState>,
 }
@@ -223,7 +219,7 @@ impl WorkerAdmissionController {
         Self::try_new(monitor, cfg).expect("invalid worker admission configuration")
     }
 
-    /// Validate the configured soft/hard task budgets and memory wait budget.
+    /// Validate the configured soft/hard task budgets.
     pub fn try_new(
         monitor: impl Into<Option<Arc<MemoryStatusMonitor>>>,
         cfg: WorkerAdmissionConfig,
@@ -235,45 +231,11 @@ impl WorkerAdmissionController {
                 cfg.soft_max_active_tasks
             );
         }
-        let monitor = monitor.into();
-        if let Some(monitor) = &monitor {
-            let recovery_bound = monitor.recovery_wait_bound();
-            if cfg.admission_wait_timeout <= recovery_bound {
-                return config_err!(
-                    "worker admission_wait_timeout ({:?}) must exceed memory recovery bound ({:?} = cooldown + 2 * sample_interval)",
-                    cfg.admission_wait_timeout,
-                    recovery_bound
-                );
-            }
-        }
         Ok(Arc::new(Self {
-            monitor,
-            watcher: Once::new(),
+            monitor: monitor.into(),
             cfg,
             state: Mutex::new(AdmissionState::default()),
         }))
-    }
-
-    // Subscribe before the first memory check so a recovery between the
-    // check and enqueue cannot be missed. All worker clones share this Once.
-    fn ensure_memory_watcher(self: &Arc<Self>) {
-        let Some(monitor) = &self.monitor else {
-            return;
-        };
-        self.watcher.call_once(|| {
-            let mut samples = monitor.subscribe();
-            let weak = Arc::downgrade(self);
-            #[allow(clippy::disallowed_methods)]
-            tokio::spawn(async move {
-                // Pool usage may recover between two Normal samples.
-                while samples.changed().await.is_ok() {
-                    let Some(controller) = weak.upgrade() else {
-                        break;
-                    };
-                    controller.drain_waiters();
-                }
-            });
-        });
     }
 
     pub fn stats(&self) -> AdmissionStats {
@@ -300,24 +262,23 @@ impl WorkerAdmissionController {
         self.cfg.hard_max_active_tasks != 0 && state.worker_active >= self.cfg.hard_max_active_tasks
     }
 
-    fn decide_admission(
-        &self,
-        state: &AdmissionState,
-        priority: QueryPriority,
-        skip_memory_check: bool,
-        from_waiting_queue: bool,
-    ) -> AdmissionDecision {
-        if !skip_memory_check && !self.memory_allows_admission() {
-            return AdmissionDecision::Wait;
-        }
-
-        // A newly arriving query may precede both local sets.
-        let oldest = state.active_queries.first().is_none_or(|p| priority <= *p)
+    // A newly arriving query may precede both local sets.
+    fn is_oldest_for(state: &AdmissionState, priority: QueryPriority) -> bool {
+        state.active_queries.first().is_none_or(|p| priority <= *p)
             && state
                 .waiting_queries
                 .keys()
                 .next()
-                .is_none_or(|p| priority <= *p);
+                .is_none_or(|p| priority <= *p)
+    }
+
+    fn decide_admission(
+        &self,
+        state: &AdmissionState,
+        priority: QueryPriority,
+        from_waiting_queue: bool,
+    ) -> AdmissionDecision {
+        let oldest = Self::is_oldest_for(state, priority);
         let hard_reached = self.hard_limit_reached(state);
         if oldest {
             // Waiting for a slot held by this query's downstream tasks
@@ -452,7 +413,6 @@ impl WorkerAdmissionController {
             key,
             TaskSlot {
                 owner: Arc::downgrade(tracker),
-                skip_memory_check: false,
                 streams: 0,
                 state: TaskState::Sampling,
             },
@@ -469,9 +429,7 @@ impl WorkerAdmissionController {
         stream_count: usize,
     ) -> Result<StreamReservation, AcquireError> {
         debug_assert!(stream_count > 0);
-        self.ensure_memory_watcher();
         let priority = QueryPriority::new(query_seq, key);
-        let skip_memory_check = tracker.was_started();
 
         let receiver = {
             let mut state = self.state.lock().unwrap();
@@ -496,40 +454,38 @@ impl WorkerAdmissionController {
                 rx
             } else {
                 Self::register_query_priority(&mut state, key, priority)?;
-                let (slot_state, rx) =
-                    match self.decide_admission(&state, priority, skip_memory_check, false) {
-                        AdmissionDecision::Admit => {
-                            Self::activate_task(&mut state, key, priority);
-                            (TaskState::Active, None)
-                        }
-                        AdmissionDecision::Reject(err) => {
+                let (slot_state, rx) = match self.decide_admission(&state, priority, false) {
+                    AdmissionDecision::Admit => {
+                        Self::activate_task(&mut state, key, priority);
+                        (TaskState::Active, None)
+                    }
+                    AdmissionDecision::Reject(err) => {
+                        state.rejected_total += 1;
+                        Self::cleanup_query_priority(&mut state, key.query_id);
+                        return Err(err.into());
+                    }
+                    AdmissionDecision::Wait => {
+                        if self.cfg.queue_size == 0
+                            || state.queued_task_count >= self.cfg.queue_size
+                        {
                             state.rejected_total += 1;
                             Self::cleanup_query_priority(&mut state, key.query_id);
-                            return Err(err.into());
+                            return Err(AdmissionError::QueueFull.into());
                         }
-                        AdmissionDecision::Wait => {
-                            if self.cfg.queue_size == 0
-                                || state.queued_task_count >= self.cfg.queue_size
-                            {
-                                state.rejected_total += 1;
-                                Self::cleanup_query_priority(&mut state, key.query_id);
-                                return Err(AdmissionError::QueueFull.into());
-                            }
-                            let (result_tx, rx) = watch::channel(None);
-                            state
-                                .waiting_queries
-                                .entry(priority)
-                                .or_default()
-                                .push_back(key);
-                            state.queued_task_count += 1;
-                            (TaskState::Waiting(result_tx), Some(rx))
-                        }
-                    };
+                        let (result_tx, rx) = watch::channel(None);
+                        state
+                            .waiting_queries
+                            .entry(priority)
+                            .or_default()
+                            .push_back(key);
+                        state.queued_task_count += 1;
+                        (TaskState::Waiting(result_tx), Some(rx))
+                    }
+                };
                 state.task_slots.insert(
                     key,
                     TaskSlot {
                         owner: Arc::downgrade(&tracker),
-                        skip_memory_check,
                         streams: stream_count,
                         state: slot_state,
                     },
@@ -572,7 +528,6 @@ impl WorkerAdmissionController {
                 return Err(error);
             }
         }
-        reservation.task.tracker.mark_started();
         Ok(reservation)
     }
 
@@ -598,24 +553,12 @@ impl WorkerAdmissionController {
         }
     }
 
-    fn drain_waiters(&self) {
-        let ready = {
-            let mut state = self.state.lock().unwrap();
-            self.schedule_waiting(&mut state)
-        };
-        Self::send_ready(ready);
-    }
-
     // Return the senders so wakeups always happen outside the state lock.
     fn schedule_waiting(&self, state: &mut AdmissionState) -> WaitingReady {
         let mut ready = Vec::new();
         while let Some(priority) = state.waiting_queries.keys().next().copied() {
             while let Some(key) = state.waiting_queries[&priority].front().copied() {
-                let skip_memory_check = state
-                    .task_slots
-                    .get(&key)
-                    .is_some_and(|slot| slot.skip_memory_check);
-                let result = match self.decide_admission(state, priority, skip_memory_check, true) {
+                let result = match self.decide_admission(state, priority, true) {
                     AdmissionDecision::Admit => Ok(()),
                     AdmissionDecision::Wait => return ready,
                     AdmissionDecision::Reject(err) => Err(err),
@@ -832,8 +775,6 @@ impl Drop for PartitionStreamGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::MemoryMonitorConfig;
-    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
     use futures::{FutureExt, StreamExt, stream};
 
     fn key(query: u128, task_number: usize) -> TaskKey {
@@ -842,19 +783,6 @@ mod tests {
             stage_id: 0,
             task_number,
         }
-    }
-
-    fn monitor(pool: Arc<dyn MemoryPool>) -> Arc<MemoryStatusMonitor> {
-        MemoryStatusMonitor::new(
-            pool,
-            100,
-            Duration::from_millis(10),
-            MemoryMonitorConfig {
-                cooldown: Duration::from_millis(10),
-                pod_memory_limit_bytes: Some(u64::MAX),
-                ..Default::default()
-            },
-        )
     }
 
     fn controller_with_monitor(
@@ -879,7 +807,6 @@ mod tests {
     #[test]
     fn construction_does_not_require_a_tokio_runtime() {
         let ctl = controller(0, 0);
-        assert!(!ctl.watcher.is_completed());
         assert_eq!(ctl.stats(), AdmissionStats::default());
     }
 
@@ -920,8 +847,6 @@ mod tests {
         ));
         let mut q3 = Box::pin(ctl.acquire(key(3, 0), 3, Default::default(), 1, 1));
         assert!(q3.as_mut().now_or_never().is_none());
-        // A memory sample can trigger a rescan while all slots are occupied.
-        ctl.drain_waiters();
         assert_eq!(ctl.stats().queued_tasks, 2);
         assert_eq!(ctl.stats().rejected_total, 1);
 
@@ -1086,193 +1011,6 @@ mod tests {
         assert_eq!(ctl.stats().queued_tasks, 0);
         drop(a);
         drop(b);
-        let stats = ctl.stats();
-        assert_eq!(stats.active_tasks, 0);
-        assert_eq!(stats.queued_tasks, 0);
-        assert_eq!(stats.rejected_total, 0);
-        assert_eq!(stats.peak_active_tasks, 1);
-    }
-
-    #[test]
-    fn admission_wait_timeout_must_outlast_memory_recovery_bound() {
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(100));
-        let monitor = MemoryStatusMonitor::new(
-            pool,
-            100,
-            Duration::from_millis(10),
-            MemoryMonitorConfig {
-                cooldown: Duration::from_millis(100),
-                pod_memory_limit_bytes: Some(u64::MAX),
-                ..Default::default()
-            },
-        );
-        let bound = monitor.recovery_wait_bound();
-        assert_eq!(bound, Duration::from_millis(120));
-
-        let too_short = WorkerAdmissionConfig {
-            admission_wait_timeout: bound,
-            ..Default::default()
-        };
-        assert!(WorkerAdmissionController::try_new(Some(Arc::clone(&monitor)), too_short).is_err());
-
-        let sufficient = WorkerAdmissionConfig {
-            admission_wait_timeout: bound + Duration::from_millis(1),
-            ..Default::default()
-        };
-        assert!(WorkerAdmissionController::try_new(Some(monitor), sufficient).is_ok());
-    }
-
-    #[tokio::test]
-    async fn memory_recovery_waits_through_overloaded_cooldown_and_normal() {
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(100));
-        let memory = MemoryConsumer::new("pressure").register(&pool);
-        let monitor = MemoryStatusMonitor::new(
-            Arc::clone(&pool),
-            100,
-            Duration::from_millis(10),
-            MemoryMonitorConfig {
-                cooldown: Duration::from_millis(80),
-                pod_memory_limit_bytes: Some(u64::MAX),
-                ..Default::default()
-            },
-        );
-        monitor.start().unwrap();
-        memory.try_grow(90).unwrap();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-        while monitor.latest().memory_state != crate::MemoryPressureState::Overloaded {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "monitor did not enter Overloaded: {:?}",
-                monitor.latest().memory_state
-            );
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-
-        let ctl = WorkerAdmissionController::new(
-            Some(Arc::clone(&monitor)),
-            WorkerAdmissionConfig {
-                soft_max_active_tasks: 1,
-                hard_max_active_tasks: 2,
-                admission_wait_timeout: Duration::from_millis(500),
-                ..Default::default()
-            },
-        );
-        let mut waiting = Box::pin(ctl.acquire(key(1, 0), 1, Default::default(), 1, 1));
-        assert!(waiting.as_mut().now_or_never().is_none());
-        assert_eq!(ctl.stats().queued_tasks, 1);
-
-        memory.shrink(90);
-        let acquisition = tokio::time::timeout(Duration::from_secs(1), waiting)
-            .await
-            .expect("memory recovery did not wake waiter")
-            .expect("waiter should be admitted after cooldown");
-        assert!(
-            matches!(
-                monitor.latest().memory_state,
-                crate::MemoryPressureState::Normal
-            ),
-            "waiter returned before monitor reached Normal"
-        );
-        assert_eq!(ctl.stats().active_tasks, 1);
-        drop(acquisition);
-        assert_eq!(ctl.stats().active_tasks, 0);
-    }
-
-    #[tokio::test]
-    async fn started_task_readmission_skips_memory_check() {
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(100));
-        let memory = MemoryConsumer::new("buffered-output").register(&pool);
-        let monitor = monitor(Arc::clone(&pool));
-        let ctl = controller_with_monitor(Some(monitor), 1, 2);
-        let tracker = Arc::new(TaskOutcomeTracker::default());
-        let task = key(1, 0);
-
-        // First range starts the task, then releases the slot while the task
-        // is still incomplete.
-        let first = ctl
-            .acquire(task, 1, Arc::clone(&tracker), 2, 1)
-            .await
-            .unwrap();
-        assert!(tracker.was_started());
-        drop(first);
-        assert_eq!(ctl.stats().active_tasks, 0);
-        assert!(!ctl.state.lock().unwrap().task_slots.contains_key(&task));
-
-        // Simulate buffered output from this started task holding most of the
-        // worker memory pool. Re-admission of the same task must still be able
-        // to drain it.
-        memory.try_grow(90).unwrap();
-        let resumed = ctl
-            .acquire(task, 1, Arc::clone(&tracker), 2, 1)
-            .await
-            .expect("a started task must not be blocked by its own buffered memory");
-        assert_eq!(ctl.stats().active_tasks, 1);
-        drop(resumed);
-        assert_eq!(ctl.stats().active_tasks, 0);
-
-        // A new task is still subject to the memory check.
-        let mut other = Box::pin(ctl.acquire(key(2, 0), 2, Default::default(), 2, 1));
-        assert!(other.as_mut().now_or_never().is_none());
-        assert_eq!(ctl.stats().queued_tasks, 1);
-        drop(other);
-        assert_eq!(ctl.stats().queued_tasks, 0);
-        memory.shrink(90);
-    }
-
-    #[tokio::test]
-    async fn new_requests_and_sampling_do_not_bypass_waiting_queue() {
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(100));
-        let memory = MemoryConsumer::new("pressure").register(&pool);
-        let monitor = monitor(Arc::clone(&pool));
-        let ctl = controller_with_monitor(Some(monitor), 1, 2);
-        memory.try_grow(90).unwrap();
-
-        let mut older = Box::pin(ctl.acquire(key(1, 0), 1, Default::default(), 1, 1));
-        assert!(older.as_mut().now_or_never().is_none());
-        assert_eq!(ctl.stats().queued_tasks, 1);
-
-        // Memory is live-available again, but the watcher has not drained the queue yet.
-        memory.shrink(90);
-        let mut newer = Box::pin(ctl.acquire(key(2, 0), 2, Default::default(), 1, 1));
-        assert!(
-            newer.as_mut().now_or_never().is_none(),
-            "new request must not bypass the already queued waiter"
-        );
-        assert_eq!(ctl.stats().queued_tasks, 2);
-        assert!(!ctl.try_acquire_sampling(key(3, 0), 3, &Arc::new(TaskOutcomeTracker::default())));
-
-        ctl.drain_waiters();
-        let older_reservation = older.now_or_never().unwrap().unwrap();
-        assert!(
-            newer.as_mut().now_or_never().is_none(),
-            "older waiter must be admitted before newer waiter"
-        );
-        drop(older_reservation);
-        let newer_reservation = newer.now_or_never().unwrap().unwrap();
-        drop(newer_reservation);
-        let stats = ctl.stats();
-        assert_eq!(stats.active_tasks, 0);
-        assert_eq!(stats.queued_tasks, 0);
-    }
-
-    #[tokio::test]
-    async fn live_pool_pressure_waits_until_normal_sample() {
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(100));
-        let memory = MemoryConsumer::new("test").register(&pool);
-        let monitor = monitor(pool);
-        let ctl = controller_with_monitor(Some(monitor.clone()), 0, 0);
-        memory.try_grow(85).unwrap();
-        let mut waiting = Box::pin(ctl.acquire(key(1, 0), 1, Default::default(), 1, 1));
-        assert!(waiting.as_mut().now_or_never().is_none());
-        assert_eq!(ctl.stats().queued_tasks, 1);
-        memory.shrink(85);
-        monitor.start().unwrap();
-        let request = tokio::time::timeout(Duration::from_secs(1), waiting)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(ctl.stats().active_tasks, 1);
-        drop(request);
         let stats = ctl.stats();
         assert_eq!(stats.active_tasks, 0);
         assert_eq!(stats.queued_tasks, 0);

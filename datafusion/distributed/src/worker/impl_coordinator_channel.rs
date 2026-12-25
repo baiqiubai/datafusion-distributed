@@ -696,7 +696,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn execute_task_waits_for_memory_recovery_under_live_pool_pressure() -> Result<()> {
+    async fn execute_task_does_not_wait_for_memory_pressure() -> Result<()> {
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(100));
         let memory = MemoryConsumer::new("pressure").register(&pool);
         let monitor = MemoryStatusMonitor::new(
@@ -709,8 +709,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let controller =
-            WorkerAdmissionController::new(monitor.clone(), admission_config(0, 0, 256));
+        let controller = WorkerAdmissionController::new(monitor, admission_config(0, 0, 256));
         let worker = Worker::default().with_admission_controller(controller.clone());
         let request = plain_plan(0);
         let key = request.task_key;
@@ -724,16 +723,12 @@ mod tests {
             .await?;
 
         memory.try_grow(85)?;
-        let mut execution = Box::pin(worker.execute_task(execute_request(key)));
-        assert!(execution.as_mut().now_or_never().is_none());
-        assert_eq!(controller.stats().active_tasks, 0);
-        assert_eq!(controller.stats().queued_tasks, 1);
-
-        memory.shrink(85);
-        monitor.start()?;
-        let (mut outputs, _) = tokio::time::timeout(Duration::from_secs(1), execution)
-            .await
-            .expect("memory recovery did not wake execute_task")?;
+        let (mut outputs, _) = tokio::time::timeout(
+            Duration::from_secs(1),
+            worker.execute_task(execute_request(key)),
+        )
+        .await
+        .expect("memory pressure must not block task admission")?;
         assert_eq!(controller.stats().active_tasks, 1);
         assert_eq!(controller.stats().queued_tasks, 0);
         let batches = outputs.remove(0).try_collect::<Vec<_>>().await?;
@@ -744,6 +739,7 @@ mod tests {
         assert_eq!(stats.queued_tasks, 0);
         assert_eq!(stats.rejected_total, 0);
         assert_eq!(stats.peak_active_tasks, 1);
+        memory.shrink(85);
         drop(control);
         Ok(())
     }

@@ -84,7 +84,7 @@ is admitted. Deferred or partial samples are treated as unknown runtime
 statistics rather than empty stages; the dynamic planner falls back to the
 producer stage's task count instead of collapsing the stage to one task. See
 [Task admission](../user-guide/03-worker.md#task-admission) for sizing limits,
-memory-monitor cooldown interactions, and `MemoryStatusMonitor::start()`.
+speculative sampling memory deferral, and `MemoryStatusMonitor::start()`.
 
 ### Distributed UNION operations
 

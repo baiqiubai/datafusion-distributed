@@ -128,15 +128,14 @@ and it fails fast instead of hanging until timeout. `Worker::admission_stats()`
 reports `active_tasks`, `queued_tasks`, `peak_active_tasks`, and `rejected_total`
 for tuning.
 
-When a `MemoryStatusMonitor` is attached, admission also requires the monitor's
-state to be `Normal`. `WorkerAdmissionController::try_new` rejects an
-`admission_wait_timeout` that does not exceed the monitor's recovery bound
-(`cooldown + 2 * sample_interval`), because a queued request must be able to
-outlast the cooldown and sampling delay. Call `MemoryStatusMonitor::start()` so
-the monitor publishes recovery updates and wakes queued requests; without it,
-memory waiters cannot observe recovery. A task that has already started may be
-re-admitted without rechecking memory so it can drain buffered output, while new
-tasks continue to wait for memory recovery.
+A `MemoryStatusMonitor` may still be attached to the worker for status reporting
+and to defer speculative sampling while memory pressure is high. Task admission
+itself is not blocked by the monitor: a queued admission waits only for the
+soft/hard task budget or queue order. If a running plan exhausts its memory
+budget, the DataFusion memory pool either spills or returns an allocation error,
+which fails the task through the normal outcome and slot-release path. Call
+`MemoryStatusMonitor::start()` when status publishing or sampling memory checks
+are needed.
 
 ### Avoiding admission deadlocks
 
@@ -254,14 +253,13 @@ space.
    statistics rather than empty stages, so dynamic planning does not collapse the
    stage to one task.
 
-Slot lifetime guards and memory admission provide additional progress safety:
-RAII reservation and partition-stream guards release each slot on end-of-stream,
-stream error, early drop, or coordinator-channel teardown; rejected slots remain
-until channel cleanup so stale reservations cannot roll back replacement slots.
-Memory waiters require `admission_wait_timeout > cooldown + 2 * sample_interval`,
-and an already-started task may skip the memory check when re-admitted so its own
-buffered output can be drained. Ordinary queued requests can still time out
-under sustained memory pressure or when the hard limit stays saturated.
+Slot lifetime guards provide additional progress safety: RAII reservation and
+partition-stream guards release each slot on end-of-stream, stream error, early
+drop, or coordinator-channel teardown; rejected slots remain until channel
+cleanup so stale reservations cannot roll back replacement slots. Ordinary
+queued requests can still time out when the hard limit stays saturated. Runtime
+memory pressure is handled by the memory pool/spill/allocation-error path rather
+than by holding task admission in the waiting queue.
 
 ## Worker errors
 

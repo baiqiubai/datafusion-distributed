@@ -49,7 +49,6 @@ pub(super) struct TaskOutcomeTracker {
     // Different requests can overlap, and an idle task can be admitted again.
     // Count an output partition only once across the entire plan lifetime.
     finished_partitions: Mutex<HashSet<usize>>,
-    started: AtomicBool,
     closed: AtomicBool,
 }
 
@@ -60,14 +59,6 @@ impl TaskOutcomeTracker {
 
     pub(super) fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire) || self.first_error.get().is_some()
-    }
-
-    pub(super) fn mark_started(&self) {
-        self.started.store(true, Ordering::Release);
-    }
-
-    pub(super) fn was_started(&self) -> bool {
-        self.started.load(Ordering::Acquire)
     }
 
     pub(super) fn first_error(&self) -> Option<Arc<DataFusionError>> {
